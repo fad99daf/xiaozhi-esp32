@@ -44,6 +44,10 @@ in a retryable, non-provisioning state and schedule another token/start attempt
 after a bounded delay. They must not call `EnterWifiConfigMode` merely because
 DNS, MQTT, or token fetch failed. The existing manual long-press reprovisioning
 path remains unchanged.
+If stored credentials exist but a present registration key is invalid, startup
+keeps the credentials and reports a local configuration error without automatic
+provisioning, unbind, or production fallback. Only an explicit user-initiated
+reprovisioning action may replace that record.
 
 On success, the ESP32 application stores `registration_key` beside the device
 credentials in the `tuya` NVS namespace. Both its normal startup client and
