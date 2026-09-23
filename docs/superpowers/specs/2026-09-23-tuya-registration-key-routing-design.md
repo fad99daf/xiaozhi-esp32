@@ -13,10 +13,10 @@ device must remain bound and connected after upgrading this firmware.
 The IoT client exposes a distinct, bounded `registration_key` value (up to four
 bytes plus NUL), separate from the device's `secret_key` and `authkey`. Direct
 BLE on-boarding splits the authToken at fixed offsets and retains this key
-verbatim. A 13-byte token with a three-byte suffix (for example `pro`) remains
-accepted if supported by the existing protocol; otherwise a 14-byte token has
-exactly four suffix bytes. Reject other lengths, embedded NUL, and nonprintable
-bytes before network activation. Do not interpret the key's spelling.
+verbatim. Accept exactly 14 bytes: two region bytes, eight activation-token
+bytes, and four secret bytes. Reject other lengths and nonprintable bytes
+before network activation. C-string transport cannot contain an embedded NUL;
+bounded callers must reject truncation. Do not interpret the key's spelling.
 
 Before activation, the SDK queries IoT DNS with the region and the exact
 registration key, requesting `httpsSelfUrl` and `mqttsSelfUrl` as TuyaOpen does.
@@ -37,6 +37,14 @@ DNS/MQTT failure and retries later; it must not enter BLE re-provisioning,
 unbind, or erase credentials. ATOP and OTA report a retryable failure while no
 keyed HTTPS endpoint is available.
 
+The ESP32 startup path must distinguish missing credentials (pairing needed)
+from a network/ATOP failure with stored credentials (still bound). In the
+latter case `TuyaProtocol::Start`/`Application::ActivationTask` keep the device
+in a retryable, non-provisioning state and schedule another token/start attempt
+after a bounded delay. They must not call `EnterWifiConfigMode` merely because
+DNS, MQTT, or token fetch failed. The existing manual long-press reprovisioning
+path remains unchanged.
+
 On success, the ESP32 application stores `registration_key` beside the device
 credentials in the `tuya` NVS namespace. Both its normal startup client and
 temporary OTA-check client load and pass the value back to the SDK. Distinguish
@@ -48,8 +56,9 @@ erase or cloud unbind is part of the migration.
 
 ## Scope and alternatives
 
-- Chosen: opaque key and DNS-based endpoint discovery in the SDK, with only
-  persistence in the ESP32 application. This is portable to other chipsets.
+- Chosen: opaque key and DNS-based endpoint discovery in the SDK; persistence
+  plus startup failure classification/retry in the ESP32 application. This is
+  portable to other chipsets.
 - Rejected: mapping known keys such as `pr_0` to `PRE`; it cannot represent
   production's variable keys or private-cloud destinations.
 - Rejected: resolving endpoints only in the ESP32 firmware; it duplicates
