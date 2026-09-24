@@ -49,7 +49,8 @@ keeps the credentials and reports a local configuration error without automatic
 provisioning, unbind, or production fallback. Only an explicit user-initiated
 reprovisioning action may replace that record.
 
-On success, the ESP32 application stores `registration_key` beside the device
+On success, the ESP32 application stores `registration_key` under the NVS key
+`reg_key` (ESP-IDF NVS key names are limited to 15 bytes), beside the device
 credentials in the `tuya` NVS namespace. Both its normal startup client and
 temporary OTA-check client load and pass the value back to the SDK. Distinguish
 an absent NVS key from a present but empty, truncated, or invalid one. Only an
@@ -88,4 +89,6 @@ Build and run the serial SDK test suite, then compile the ESP32-S3 firmware
 against the local SDK checkout. Confirm by source-level or host-side tests that
 both startup and OTA clients restore the NVS value, that older NVS records
 fall back to `env`, and that present-invalid keys fail closed. Device flashing
-and cloud re-provisioning require a separate user request.
+and cloud re-provisioning require a separate user request. The user has now
+explicitly requested flashing this build; flashing must preserve NVS and must
+not automatically re-provision or unbind the device.
