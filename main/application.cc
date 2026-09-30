@@ -7,6 +7,7 @@
 #include "mqtt_protocol.h"
 #include "websocket_protocol.h"
 #include "tuya_protocol.h"
+#include "tuya_mqtt_skill.h"
 #include "assets/lang_config.h"
 #include "mcp_server.h"
 #include "assets.h"
@@ -617,12 +618,15 @@ bool Application::InitializeProtocol() {
         if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
+                ++music_tts_stop_sequence_;
+                audio_service_.NotifyMusicTtsStarted();
                 Schedule([this]() {
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                const uint32_t sequence = ++music_tts_stop_sequence_;
+                Schedule([this, sequence]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -630,8 +634,17 @@ bool Application::InitializeProtocol() {
                             SetDeviceState(kDeviceStateListening);
                         }
                     }
+                    // The next main-loop pass handles STATE_CHANGED before
+                    // SCHEDULE, including EnableVoiceProcessing/ResetDecoder.
+                    Schedule([this, sequence]() {
+                        if (music_tts_stop_sequence_.load() == sequence) {
+                            audio_service_.NotifyMusicTtsFinished();
+                        }
+                    });
                 });
             } else if (strcmp(state->valuestring, "abort") == 0) {
+                ++music_tts_stop_sequence_;
+                audio_service_.NotifyMusicTtsAborted();
                 // Chat-break: user interrupted TTS -- flush immediately.
                 ESP_LOGW(TAG, "[BARGE-IN] TTS abort received, flushing audio (state=%d)", (int)GetDeviceState());
                 aborted_ = true;
@@ -653,6 +666,7 @@ bool Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "stt") == 0) {
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
+                audio_service_.NotifyMusicTurnStarted();
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 Schedule([display, message = std::string(text->valuestring)]() {
                     display->SetChatMessage("user", message.c_str());
@@ -669,6 +683,19 @@ bool Application::InitializeProtocol() {
             auto payload = cJSON_GetObjectItem(root, "payload");
             if (cJSON_IsObject(payload)) {
                 McpServer::GetInstance().ParseMessage(payload);
+            }
+        } else if (strcmp(type->valuestring, "skill") == 0) {
+            auto payload = cJSON_GetObjectItem(root, "payload");
+            if (cJSON_IsObject(payload)) {
+                const cJSON* code = cJSON_GetObjectItem(payload, "code");
+                if (cJSON_IsString(code) &&
+                    (strcmp(code->valuestring, "music") == 0 ||
+                     strcmp(code->valuestring, "story") == 0 ||
+                     strcmp(code->valuestring, "PlayControl") == 0)) {
+                    if (!audio_service_.HandleTuyaMusicSkill(payload)) {
+                        ESP_LOGW(TAG, "Tuya AI music skill card rejected");
+                    }
+                }
             }
         } else if (strcmp(type->valuestring, "system") == 0) {
             auto command = cJSON_GetObjectItem(root, "command");
@@ -1201,6 +1228,41 @@ void Application::SendMcpMessage(const std::string& payload) {
             mcp_broadcast_callback_(payload);
         }
     });
+}
+
+void Application::HandleTuyaMqttMessage(const std::string& payload) {
+    if (payload.empty() || payload.size() > 64 * 1024) return;
+    cJSON* root = cJSON_ParseWithLength(payload.data(), payload.size());
+    if (!root) {
+        ESP_LOGW(TAG, "Ignoring malformed Tuya MQTT JSON message");
+        return;
+    }
+
+    cJSON* text_root = nullptr;
+    const cJSON* packet_type = cJSON_GetObjectItem(root, "packet-type");
+    if (cJSON_IsString(packet_type) && strcmp(packet_type->valuestring, "text") == 0) {
+        const cJSON* packet_payload = cJSON_GetObjectItem(root, "payload");
+        const cJSON* data = cJSON_IsObject(packet_payload)
+                                ? cJSON_GetObjectItem(packet_payload, "data") : nullptr;
+        if (cJSON_IsString(data) && data->valuestring) {
+            text_root = cJSON_ParseWithLength(data->valuestring, strlen(data->valuestring));
+        }
+    }
+
+    const cJSON* skill_card = SelectTuyaMqttSkillCard(text_root ? text_root : root);
+
+    if (cJSON_IsObject(skill_card)) {
+        const cJSON* code = cJSON_GetObjectItem(skill_card, "code");
+        ESP_LOGI(TAG, "Tuya MQTT candidate skill code=%s",
+                 cJSON_IsString(code) ? code->valuestring : "(missing)");
+        const bool accepted = audio_service_.HandleTuyaMusicSkill(skill_card);
+        ESP_LOGI(TAG, "Tuya MQTT skill accepted=%d", (int)accepted);
+    } else {
+        ESP_LOGI(TAG, "Tuya MQTT message has no recognized skill card");
+    }
+
+    if (text_root) cJSON_Delete(text_root);
+    cJSON_Delete(root);
 }
 
 void Application::SetAecMode(AecMode mode) {

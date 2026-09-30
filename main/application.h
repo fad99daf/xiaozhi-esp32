@@ -114,6 +114,7 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+    void HandleTuyaMqttMessage(const std::string& payload);
 
     // Release the active Tuya App binding before Wi-Fi re-provisioning.
     // Returns false without changing local credentials if cloud confirmation
@@ -132,6 +133,7 @@ private:
     ~Application();
 
     std::mutex mutex_;
+    std::atomic<uint32_t> music_tts_stop_sequence_{0};
     std::deque<std::function<void()>> main_tasks_;
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
