@@ -3,9 +3,7 @@
     "builds": [
         {
             "name": "electron-bot",
-            "sdkconfig_append": [
-                "CONFIG_HTTPD_WS_SUPPORT=y"
-            ]
+            "sdkconfig_append": []
         }
     ]
 }
