@@ -23,11 +23,12 @@ class TuyaVersionReportStateTest(unittest.TestCase):
         self.assertIn("cfg.skip_version_report = !version_report_pending", source)
         self.assertIn("TuyaVersionReportState::MarkReported(cfg.sw_ver)", source)
 
-    def test_first_binding_explicitly_reports(self):
+    def test_first_binding_attempts_report_without_claiming_unverified_success(self):
         source = (MAIN / "protocols/tuya_protocol.cc").read_text()
-        onboarding = source[source.index("bool TuyaProtocol::OnBoardWithToken"):]
+        onboarding = source[source.index("bool TuyaProtocol::OnBoardWithToken"):
+                            source.index("void TuyaProtocol::OnCloudReset")]
         self.assertIn("cfg.skip_version_report = false", onboarding)
-        self.assertIn("TuyaVersionReportState::MarkReported(cfg.sw_ver)", onboarding)
+        self.assertNotIn("TuyaVersionReportState::MarkReported(cfg.sw_ver)", onboarding)
 
     def test_temporary_ota_client_skips_without_consuming(self):
         source = (MAIN / "ota.cc").read_text()
@@ -45,10 +46,13 @@ class TuyaVersionReportStateTest(unittest.TestCase):
     def test_post_ota_report_precedes_next_upgrade_check(self):
         source = (MAIN / "application.cc").read_text()
         activation = source[source.index("void Application::ActivationTask"):source.index("void Application::CheckAssetsVersion")]
-        self.assertLess(activation.index("TuyaVersionReportState::ShouldReport"),
-                        activation.index("CheckNewVersion()"))
         self.assertLess(activation.index("InitializeProtocol()"),
                         activation.index("CheckNewVersion()"))
+        protocol = (MAIN / "protocols/tuya_protocol.cc").read_text()
+        startup = protocol[protocol.index("bool TuyaProtocol::InitIotClient"):
+                           protocol.index("bool TuyaProtocol::OnBoardWithToken")]
+        self.assertLess(startup.index("TuyaVersionReportState::ShouldReport"),
+                        startup.index("iot_client_init(&cfg)"))
 
     def test_successful_report_clears_malformed_pending_state(self):
         source = (MAIN / "tuya_version_report_state.cc").read_text()

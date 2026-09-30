@@ -10,6 +10,8 @@ public:
     ~Settings();
 
     std::string GetString(const std::string& key, const std::string& default_value = "");
+    // Unlike GetString, preserves NOT_FOUND and read errors for migration logic.
+    esp_err_t GetStringStatus(const std::string& key, std::string& value, size_t max_value_length);
     void SetString(const std::string& key, const std::string& value);
     int32_t GetInt(const std::string& key, int32_t default_value = 0);
     void SetInt(const std::string& key, int32_t value);
@@ -21,6 +23,7 @@ public:
 private:
     std::string ns_;
     nvs_handle_t nvs_handle_ = 0;
+    esp_err_t open_status_ = {};
     bool read_write_ = false;
     bool dirty_ = false;
 };

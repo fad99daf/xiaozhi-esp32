@@ -19,6 +19,8 @@ public:
     ~TuyaProtocol() override;
 
     bool Start() override;
+    // Start cloud-reset receiver only after Application publishes ownership.
+    bool StartBackgroundServices();
 
     // Activate device on Tuya cloud using BLE provisioning token.
     // Requires WiFi to be connected. Saves credentials (devid, secret_key,

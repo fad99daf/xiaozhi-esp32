@@ -12,6 +12,7 @@
 #include "assets.h"
 #include "settings.h"
 #include "tuya_version_report_state.h"
+#include "tuya_registration_key.h"
 
 #include <cstring>
 #include <esp_log.h>
@@ -167,6 +168,7 @@ void Application::Initialize() {
 }
 
 void Application::Run() {
+    main_task_handle_.store(xTaskGetCurrentTaskHandle());
     // Set the priority of the main task to 10
     vTaskPrioritySet(nullptr, 10);
 
@@ -189,7 +191,11 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
-            SetDeviceState(kDeviceStateIdle);
+            // Transient cloud errors during bound-device startup are retried
+            // by ActivationTask; do not expose an unready idle state.
+            if (GetDeviceState() != kDeviceStateActivating) {
+                SetDeviceState(kDeviceStateIdle);
+            }
             Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "circle_xmark", Lang::Sounds::OGG_EXCLAMATION);
         }
 
@@ -222,13 +228,19 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
-            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
-                    audio_service_.FlushAudioQueues();
-                    protocol_->CloseAudioChannel(false);
-                    last_error_message_ = "Tuya AI connection lost";
-                    xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
-                    break;
+            if (GetDeviceState() == kDeviceStateActivating) {
+                // A failed startup candidate may be published for manual
+                // unbind only; never send stale audio through it.
+                audio_service_.FlushAudioQueues();
+            } else {
+                while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                    if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                        audio_service_.FlushAudioQueues();
+                        protocol_->CloseAudioChannel(false);
+                        last_error_message_ = "Tuya AI connection lost";
+                        xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+                        break;
+                    }
                 }
             }
         }
@@ -278,12 +290,36 @@ void Application::HandleNetworkConnectedEvent() {
             return;
         }
 
-        xTaskCreate([](void* arg) {
+        {
+            std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
+            protocol_start_in_progress_ = true;
+        }
+        if (xTaskCreate([](void* arg) {
             Application* app = static_cast<Application*>(arg);
             app->ActivationTask();
+            bool pending_without_candidate = false;
+            {
+                std::lock_guard<std::mutex> lifecycle_lock(app->protocol_lifecycle_mutex_);
+                pending_without_candidate = app->protocol_start_in_progress_;
+                app->protocol_start_in_progress_ = false;
+            }
+#if CONFIG_PROTOCOL_TUYA && CONFIG_TUYA_BLE_PROVISIONING
+            if (pending_without_candidate && Settings("tuya", false).GetBool("reprov_pending")) {
+                app->Schedule([]() {
+                    if (auto* wifi_board = dynamic_cast<WifiBoard*>(&Board::GetInstance())) {
+                        wifi_board->ResumePendingTuyaReprovisioning();
+                    }
+                });
+            }
+#endif
             app->activation_task_handle_ = nullptr;
             vTaskDelete(NULL);
-        }, "activation", 4096 * 2, this, 2, &activation_task_handle_);
+        }, "activation", 4096 * 2, this, 2, &activation_task_handle_) != pdPASS) {
+            std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
+            protocol_start_in_progress_ = false;
+            activation_task_handle_ = nullptr;
+            ESP_LOGE(TAG, "Failed to create activation task");
+        }
     }
 
     // Update the status bar immediately to show the network state
@@ -342,29 +378,72 @@ void Application::ActivationTask() {
     // Check for new assets version
     CheckAssetsVersion();
 
-    bool protocol_initialized = false;
 #if CONFIG_PROTOCOL_TUYA
     Settings tuya_settings("tuya", false);
-    if (!tuya_settings.GetString("devid").empty() &&
-        TuyaVersionReportState::ShouldReport(esp_app_get_description()->version)) {
-        protocol_initialized = InitializeProtocol();
-        if (!protocol_initialized) {
+    std::string nvs_devid;
+    esp_err_t credential_status = tuya_settings.GetStringStatus("devid", nvs_devid, 31);
+    if ((credential_status != ESP_OK && credential_status != ESP_ERR_NVS_NOT_FOUND) ||
+        (credential_status == ESP_OK && nvs_devid.empty())) {
+        ESP_LOGE(TAG, "Cannot read stored Tuya device ID; refusing automatic reprovisioning");
+        Alert(Lang::Strings::ERROR, "本地云端配置异常，请手动重新配网", "triangle_exclamation");
+        return;
+    }
+    const bool has_tuya_credentials = credential_status == ESP_OK;
+    if (!has_tuya_credentials) {
 #if CONFIG_TUYA_BLE_PROVISIONING
-            ESP_LOGW(TAG, "Tuya activation is required; entering BLE provisioning");
-            if (auto* wifi_board = dynamic_cast<WifiBoard*>(&Board::GetInstance())) {
-                wifi_board->EnterWifiConfigMode();
-            }
+        ESP_LOGI(TAG, "No Tuya binding; entering BLE provisioning");
+        if (auto* wifi_board = dynamic_cast<WifiBoard*>(&Board::GetInstance())) {
+            wifi_board->EnterWifiConfigMode();
+        }
 #endif
+        return;
+    }
+
+    char registration_key[5] = {};
+    auto key_status = LoadTuyaRegistrationKey(tuya_settings, registration_key);
+    if (key_status == TuyaRegistrationKeyStatus::kInvalid ||
+        key_status == TuyaRegistrationKeyStatus::kReadError) {
+        ESP_LOGE(TAG, "Local Tuya registration key is invalid or unreadable; binding retained");
+        Alert(Lang::Strings::ERROR, "本地云端配置异常，请手动重新配网", "triangle_exclamation");
+        return;
+    }
+
+    // Existing credentials mean a network/DNS/MQTT/token error is retryable,
+    // never a reason to unbind or enter BLE provisioning. Keep one activation
+    // task alive; each attempt replaces its failed protocol/client cleanly.
+    constexpr int kInitialRetryDelayMs = 5000;
+    constexpr int kMaxRetryDelayMs = 60000;
+    int retry_delay_ms = kInitialRetryDelayMs;
+    while (!InitializeProtocol()) {
+#if CONFIG_TUYA_BLE_PROVISIONING
+        if (tuya_settings.GetBool("reprov_pending")) {
+            // Only an explicit long-press sets this flag. Continue that
+            // existing flow on the main task even if cloud startup failed.
+            Schedule([]() {
+                if (auto* wifi_board = dynamic_cast<WifiBoard*>(&Board::GetInstance())) {
+                    wifi_board->ResumePendingTuyaReprovisioning();
+                }
+            });
             return;
         }
-    }
 #endif
+        ESP_LOGW(TAG, "Bound Tuya device unavailable; retrying in %d ms", retry_delay_ms);
+        vTaskDelay(pdMS_TO_TICKS(retry_delay_ms));
+        std::string current_devid;
+        if (tuya_settings.GetStringStatus("devid", current_devid, 31) == ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGW(TAG, "Tuya binding was cleared while waiting; stopping startup retries");
+            return;
+        }
+        retry_delay_ms = retry_delay_ms < kMaxRetryDelayMs / 2
+                             ? retry_delay_ms * 2 : kMaxRetryDelayMs;
+    }
 
-    // Check for new firmware version
+    // Version check follows a successful protocol start. With a keyed client,
+    // OTA must use the same DNS-selected HTTPS endpoint as the session token.
     CheckNewVersion();
-
-    // Initialize the protocol
-    if (!protocol_initialized && !InitializeProtocol()) {
+#else
+    CheckNewVersion();
+    if (!InitializeProtocol()) {
 #if CONFIG_TUYA_BLE_PROVISIONING
         ESP_LOGW(TAG, "Tuya activation is required; entering BLE provisioning");
         if (auto* wifi_board = dynamic_cast<WifiBoard*>(&Board::GetInstance())) {
@@ -373,6 +452,7 @@ void Application::ActivationTask() {
 #endif
         return;
     }
+#endif
 
     ota_->MarkCurrentVersionValid();
 
@@ -543,6 +623,20 @@ void Application::CheckNewVersion() {
 }
 
 bool Application::InitializeProtocol() {
+    {
+        std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
+        // An explicit unbind already owns the previous candidate, or a
+        // persisted manual request can use it; do not start another client.
+        bool pending_with_candidate = false;
+#if CONFIG_PROTOCOL_TUYA && CONFIG_TUYA_BLE_PROVISIONING
+        pending_with_candidate = protocol_ && Settings("tuya", false).GetBool("reprov_pending");
+#endif
+        if (manual_unbind_reserved_ || pending_with_candidate) {
+            protocol_start_in_progress_ = false;
+            return false;
+        }
+        protocol_start_in_progress_ = true;
+    }
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
     auto codec = board.GetAudioCodec();
@@ -550,31 +644,32 @@ bool Application::InitializeProtocol() {
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
 
 #if CONFIG_PROTOCOL_TUYA
-    protocol_ = std::make_unique<TuyaProtocol>();
+    std::unique_ptr<Protocol> candidate = std::make_unique<TuyaProtocol>();
 #else
+    std::unique_ptr<Protocol> candidate;
     if (ota_->HasTuyaConfig()) {
-        protocol_ = std::make_unique<TuyaProtocol>();
+        candidate = std::make_unique<TuyaProtocol>();
     } else if (ota_->HasMqttConfig()) {
-        protocol_ = std::make_unique<MqttProtocol>();
+        candidate = std::make_unique<MqttProtocol>();
     } else if (ota_->HasWebsocketConfig()) {
-        protocol_ = std::make_unique<WebsocketProtocol>();
+        candidate = std::make_unique<WebsocketProtocol>();
     } else {
         ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
-        protocol_ = std::make_unique<MqttProtocol>();
+        candidate = std::make_unique<MqttProtocol>();
     }
 #endif
 
-    protocol_->OnConnected([this]() {
+    candidate->OnConnected([this]() {
         DismissAlert();
     });
 
-    protocol_->OnNetworkError([this](const std::string& message) {
+    candidate->OnNetworkError([this](const std::string& message) {
         audio_service_.FlushAudioQueues();
         last_error_message_ = message;
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
     
-    protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+    candidate->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         if (GetDeviceState() == kDeviceStateSpeaking && !aborted_) {
             // Non-blocking: the TAI receive thread must never block here, otherwise
             // CHAT_BREAK events cannot be delivered for barge-in.
@@ -594,7 +689,7 @@ bool Application::InitializeProtocol() {
         }
     });
     
-    protocol_->OnAudioChannelOpened([this, codec, &board]() {
+    candidate->OnAudioChannelOpened([this, codec, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG, "Server sample rate %d does not match device output sample rate %d, resampling may cause distortion",
@@ -602,7 +697,7 @@ bool Application::InitializeProtocol() {
         }
     });
     
-    protocol_->OnAudioChannelClosed([this, &board]() {
+    candidate->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
@@ -611,7 +706,7 @@ bool Application::InitializeProtocol() {
         });
     });
     
-    protocol_->OnIncomingJson([this, display](const cJSON* root) {
+    candidate->OnIncomingJson([this, display](const cJSON* root) {
         // Parse JSON data
         auto type = cJSON_GetObjectItem(root, "type");
         if (strcmp(type->valuestring, "tts") == 0) {
@@ -717,7 +812,59 @@ bool Application::InitializeProtocol() {
         }
     });
     
-    return protocol_->Start();
+    // A failed Tuya Start can still own a usable IoT client (for example when
+    // session-token fetch fails). Publish it on the main task for an explicit
+    // cloud unbind, but never start its reset-notice pump or normal audio.
+    bool started = candidate->Start();
+#if !CONFIG_PROTOCOL_TUYA
+    if (!started) {
+        std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
+        protocol_start_in_progress_ = false;
+        return false;
+    }
+#endif
+
+    struct Completion {
+        StaticSemaphore_t storage;
+        SemaphoreHandle_t done;
+        bool started = false;
+    };
+    auto completion = std::make_shared<Completion>();
+    completion->done = xSemaphoreCreateBinaryStatic(&completion->storage);
+    auto holder = std::make_shared<std::unique_ptr<Protocol>>(std::move(candidate));
+    Schedule([this, candidate = holder, completion, started]() {
+        {
+            std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
+            bool can_publish = true;
+            bool reprov_pending = false;
+#if CONFIG_PROTOCOL_TUYA
+            // Binding may have been removed by a manual/cloud reset during
+            // Start. Do not resurrect that now-stale protocol.
+            Settings tuya_settings("tuya", false);
+            std::string current_devid;
+            can_publish = tuya_settings.GetStringStatus("devid", current_devid, 31) == ESP_OK &&
+                          !current_devid.empty();
+#if CONFIG_TUYA_BLE_PROVISIONING
+            // Preserve the candidate for the deferred long-press, but never
+            // start its background pump or treat activation as complete.
+            reprov_pending = tuya_settings.GetBool("reprov_pending");
+#endif
+#endif
+            if (can_publish) {
+                protocol_ = std::move(*candidate);
+                if (started && !reprov_pending) {
+                    auto* tuya = dynamic_cast<TuyaProtocol*>(protocol_.get());
+                    completion->started = !tuya || tuya->StartBackgroundServices();
+                    // If pump creation fails, keep the IoT client available
+                    // for an explicit cloud unbind during startup retry.
+                }
+            }
+            protocol_start_in_progress_ = false;
+        }
+        xSemaphoreGive(completion->done);
+    });
+    xSemaphoreTake(completion->done, portMAX_DELAY);
+    return completion->started;
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
@@ -786,7 +933,8 @@ void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
     
     if (state == kDeviceStateActivating) {
-        SetDeviceState(kDeviceStateIdle);
+        // Startup/retry has no published protocol yet. Ignore conversation
+        // input until MAIN_EVENT_ACTIVATION_DONE makes the device idle.
         return;
     } else if (state == kDeviceStateWifiConfiguring) {
         audio_service_.EnableAudioTesting(true);
@@ -844,7 +992,7 @@ void Application::HandleStartListeningEvent() {
     auto state = GetDeviceState();
     
     if (state == kDeviceStateActivating) {
-        SetDeviceState(kDeviceStateIdle);
+        // Do not expose idle while a candidate protocol is still starting.
         return;
     } else if (state == kDeviceStateWifiConfiguring) {
         audio_service_.EnableAudioTesting(true);
@@ -889,6 +1037,9 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    if (GetDeviceState() == kDeviceStateActivating) {
+        return;
+    }
     if (!protocol_) {
         return;
     }
@@ -928,9 +1079,6 @@ void Application::HandleWakeWordDetectedEvent() {
             play_popup_on_listening_ = true;
             SetListeningMode(GetDefaultListeningMode());
         }
-    } else if (state == kDeviceStateActivating) {
-        // Restart the activation check if the wake word is detected during activation
-        SetDeviceState(kDeviceStateIdle);
     }
 }
 
@@ -1074,11 +1222,14 @@ ListeningMode Application::GetDefaultListeningMode() const {
 
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");
-    // Disconnect the audio channel
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
-        protocol_->CloseAudioChannel();
+    {
+        std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
+        // Disconnect before releasing the protocol object.
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        }
+        protocol_.reset();
     }
-    protocol_.reset();
     audio_service_.Stop();
 
     vTaskDelay(pdMS_TO_TICKS(1000));
@@ -1138,6 +1289,13 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
+    if (GetDeviceState() == kDeviceStateActivating) {
+        return;
+    }
+    if (xTaskGetCurrentTaskHandle() != main_task_handle_.load()) {
+        Schedule([this, wake_word]() { WakeWordInvoke(wake_word); });
+        return;
+    }
     if (!protocol_) {
         return;
     }
@@ -1234,7 +1392,41 @@ void Application::PlaySound(const std::string_view& sound) {
     audio_service_.PlaySound(sound);
 }
 
+bool Application::DeferTuyaReprovisioningIfStarting() {
+    std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
+    if (protocol_start_in_progress_) {
+        // Do not charge an attempt before the worker has handed ownership to
+        // Run(). ActivationTask will resume this request after publication.
+        Settings settings("tuya", true);
+        settings.SetBool("reprov_pending", true);
+        return true;
+    }
+    // Prevent the next retry from beginning while manual unbind uses the
+    // previously published candidate.
+    manual_unbind_reserved_ = true;
+    return false;
+}
+
 bool Application::UnbindTuyaForWifiReprovisioning() {
+    // Button callbacks run outside Run(). Execute SDK teardown on the same
+    // task that owns protocol_ and its readers, avoiding use-after-free.
+    if (xTaskGetCurrentTaskHandle() != main_task_handle_.load()) {
+        struct Completion {
+            StaticSemaphore_t storage;
+            SemaphoreHandle_t done;
+            bool result = false;
+        };
+        auto completion = std::make_shared<Completion>();
+        completion->done = xSemaphoreCreateBinaryStatic(&completion->storage);
+        Schedule([this, completion]() {
+            completion->result = UnbindTuyaForWifiReprovisioning();
+            xSemaphoreGive(completion->done);
+        });
+        xSemaphoreTake(completion->done, portMAX_DELAY);
+        return completion->result;
+    }
+    std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
+    manual_unbind_reserved_ = false;
     if (!protocol_) {
         ESP_LOGE(TAG, "Cannot unbind Tuya device: protocol is not initialized");
         return false;
@@ -1244,6 +1436,7 @@ bool Application::UnbindTuyaForWifiReprovisioning() {
 
 void Application::ResetProtocol() {
     Schedule([this]() {
+        std::lock_guard<std::mutex> lifecycle_lock(protocol_lifecycle_mutex_);
         // Close audio channel if opened
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();

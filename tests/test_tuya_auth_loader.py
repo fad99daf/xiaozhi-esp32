@@ -42,6 +42,7 @@ STUB_NVS_FLASH_H = """\
 #define NVS_FLASH_STUB_H
 #include <stdint.h>
 typedef uint32_t nvs_handle_t;
+typedef int esp_err_t;
 #endif
 """
 

@@ -2,6 +2,7 @@
 #include "tuya_auth.h"
 #include "tuya_version_report_state.h"
 #include "settings.h"
+#include "tuya_registration_key.h"
 #include "application.h"
 #include "board.h"
 #include "display.h"
@@ -152,6 +153,12 @@ bool TuyaProtocol::InitIotClient() {
         strncpy((char*)cfg.local_key, nvs_local.c_str(), sizeof(cfg.local_key) - 1);
         cfg.region = (iot_region_t)tuya_nvs.GetInt("region", (int32_t)AY);
         cfg.env = (iot_env_t)tuya_nvs.GetInt("env", (int32_t)PROD);
+        auto key_status = LoadTuyaRegistrationKey(tuya_nvs, cfg.registration_key);
+        if (key_status == TuyaRegistrationKeyStatus::kInvalid ||
+            key_status == TuyaRegistrationKeyStatus::kReadError) {
+            ESP_LOGE(TAG, "Stored Tuya registration key is invalid or unreadable; keeping binding");
+            return false;
+        }
         cfg.mqtt_disable_tls = false;
         cfg.cert_bundle_attach = (tls_cert_bundle_attach_fn)esp_crt_bundle_attach;
         cfg.sw_ver = esp_app_get_description()->version;
@@ -167,14 +174,22 @@ bool TuyaProtocol::InitIotClient() {
 
         iot_client_ = iot_client_init(&cfg);
         if (iot_client_) {
-            if (version_report_pending && !TuyaVersionReportState::MarkReported(cfg.sw_ver)) {
+            // The SDK currently treats both metadata/version reports as
+            // non-fatal and does not expose their result. For keyed clients,
+            // never persist a speculative success: retry reporting next boot.
+            if (version_report_pending && key_status == TuyaRegistrationKeyStatus::kMissing &&
+                !TuyaVersionReportState::MarkReported(cfg.sw_ver)) {
                 ESP_LOGW(TAG, "Could not persist completed version report; reporting will retry");
             }
+            if (version_report_pending && key_status == TuyaRegistrationKeyStatus::kValid) {
+                ESP_LOGI(TAG, "Keyed version report remains pending (HTTPS endpoint %s)",
+                         iot_client_->https_url[0] ? "resolved" : "unavailable");
+            }
             ESP_LOGI(TAG, "IoT client initialized from NVS (devid=%s)", nvs_devid.c_str());
-            StartMqttPump();
             return true;
         }
-        ESP_LOGW(TAG, "NVS credentials failed, trying on-boarding...");
+        ESP_LOGW(TAG, "IoT client unavailable; preserving stored binding for retry");
+        return false;
     }
 
     ESP_LOGE(TAG, "No credentials available - device not activated");
@@ -182,7 +197,7 @@ bool TuyaProtocol::InitIotClient() {
 }
 
 bool TuyaProtocol::OnBoardWithToken(const std::string& token) {
-    ESP_LOGI(TAG, "On-boarding with BLE token: %s", token.c_str());
+    ESP_LOGI(TAG, "On-boarding with BLE token (len=%u)", (unsigned)token.size());
 
     EnsureSdkInitialized();
 
@@ -216,17 +231,17 @@ bool TuyaProtocol::OnBoardWithToken(const std::string& token) {
         settings.SetString("devid", client->devid);
         settings.SetString("secret_key", client->secret_key);
         settings.SetString("local_key", client->local_key);
+        settings.SetString("reg_key", client->registration_key);
         settings.SetInt("region", (int32_t)client->region);
         settings.SetInt("env", (int32_t)client->env);
     }
-    if (!TuyaVersionReportState::MarkReported(cfg.sw_ver)) {
-        ESP_LOGW(TAG, "Could not persist completed first-binding version report");
-    }
+    // Do not mark keyed reporting complete here: SDK report errors are
+    // currently non-fatal and not returned by this constructor.
 
     ESP_LOGI(TAG, "On-boarded successfully, devid=%s", client->devid);
 
-    // don't Free the client —  the mqtt is used by data point management
-    //iot_client_deinit(client);
+    // The provisioner reboots after this call; no pump owns this client.
+    iot_client_deinit(client);
     return true;
 }
 
@@ -280,6 +295,10 @@ bool TuyaProtocol::StartMqttPump() {
         return false;
     }
     return true;
+}
+
+bool TuyaProtocol::StartBackgroundServices() {
+    return StartMqttPump();
 }
 
 void TuyaProtocol::StopMqttPump() {
@@ -383,6 +402,7 @@ bool TuyaProtocol::UnbindForWifiReprovisioning() {
 
     // iot_client_reset() destroys the client on success. Stop the MQTT pump
     // first so it cannot be using the client concurrently.
+    const bool restart_pump = mqtt_pump_running_.load();
     StopMqttPump();
     CloseAudioChannel(false);
 
@@ -393,7 +413,7 @@ bool TuyaProtocol::UnbindForWifiReprovisioning() {
         ESP_LOGE(TAG, "Cloud unbind failed: %d, errorCode=%s", ret, error_code);
         // Reset failure leaves the client valid, so resume receiving cloud
         // messages and keep all local credentials for a later retry.
-        if (!StartMqttPump()) {
+        if (restart_pump && !StartMqttPump()) {
             ESP_LOGE(TAG, "Failed to restart MQTT pump after cloud unbind failure");
         }
         return false;
@@ -579,6 +599,7 @@ bool TuyaProtocol::RefreshTaiContext() {
 
     if (!ParseToken()) return false;
     if (!BuildTaiContext()) return false;
+    if (!StartMqttPump()) return false;
     return true;
 }
 

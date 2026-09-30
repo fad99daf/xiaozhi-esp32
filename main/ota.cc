@@ -1,6 +1,7 @@
 #include "ota.h"
 #include "system_info.h"
 #include "settings.h"
+#include "tuya_registration_key.h"
 #include "tuya_version_report_state.h"
 #include "assets/lang_config.h"
 
@@ -562,8 +563,17 @@ bool Ota::CheckTuyaVersion(std::function<void(int progress, size_t speed)> callb
     strncpy((char*)cfg.secret_key, nvs_secret.c_str(), sizeof(cfg.secret_key) - 1);
     strncpy((char*)cfg.local_key, nvs_local.c_str(), sizeof(cfg.local_key) - 1);
     cfg.region = (iot_region_t)tuya_nvs.GetInt("region", (int32_t)AY);
-    cfg.env = PROD;
+    cfg.env = (iot_env_t)tuya_nvs.GetInt("env", (int32_t)PROD);
+    auto key_status = LoadTuyaRegistrationKey(tuya_nvs, cfg.registration_key);
+    if (key_status == TuyaRegistrationKeyStatus::kInvalid ||
+        key_status == TuyaRegistrationKeyStatus::kReadError) {
+        ESP_LOGE(TAG, "Stored Tuya registration key is invalid or unreadable; skipping OTA check");
+        return false;
+    }
     cfg.mqtt_disable_tls = false;
+    // The main protocol already owns this device's MQTT client ID. OTA only
+    // uses HTTPS/ATOP and must not displace the active MQTT connection.
+    cfg.mqtt_disable_auto_connect = true;
     cfg.cert_bundle_attach = (tls_cert_bundle_attach_fn)esp_crt_bundle_attach;
     cfg.sw_ver = current_version_.c_str();
     cfg.skip_version_report = true;

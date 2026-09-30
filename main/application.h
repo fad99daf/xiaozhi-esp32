@@ -3,6 +3,7 @@
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <esp_timer.h>
 
@@ -11,6 +12,7 @@
 #include <deque>
 #include <memory>
 #include <functional>
+#include <atomic>
 
 #include "protocol.h"
 #include "ota.h"
@@ -119,6 +121,9 @@ public:
     // Returns false without changing local credentials if cloud confirmation
     // cannot be obtained.
     bool UnbindTuyaForWifiReprovisioning();
+    // Persist a manual request and defer it while a startup candidate is in
+    // flight; otherwise reserve the existing candidate for the unbind call.
+    bool DeferTuyaReprovisioningIfStarting();
     
     /**
      * Reset protocol resources (thread-safe)
@@ -132,6 +137,12 @@ private:
     ~Application();
 
     std::mutex mutex_;
+    // Protocol ownership is published/reset on Run's task. Serialize the
+    // synchronous unbind path without holding the schedule queue mutex.
+    std::mutex protocol_lifecycle_mutex_;
+    bool protocol_start_in_progress_ = false;  // guarded by protocol_lifecycle_mutex_
+    bool manual_unbind_reserved_ = false;      // guarded by protocol_lifecycle_mutex_
+    std::atomic<TaskHandle_t> main_task_handle_{nullptr};
     std::deque<std::function<void()>> main_tasks_;
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;

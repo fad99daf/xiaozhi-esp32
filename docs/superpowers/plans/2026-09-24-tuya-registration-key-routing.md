@@ -42,10 +42,10 @@
 
 ### Task 4: Keep bound devices out of provisioning on network failure
 
-**Files:** firmware `main/application.cc`, `main/protocols/tuya_protocol.cc`, possibly `main/application.h`, and the above host tests.
+**Files:** firmware `main/application.cc`, `main/application.h`, `main/protocols/tuya_protocol.cc`, `main/boards/common/wifi_board.cc`, and the above host tests.
 
 - [ ] Add red tests for stored credentials + transient DNS/MQTT/token failure => no `EnterWifiConfigMode`, credentials retained, delayed retry; no credentials => ordinary provisioning; invalid stored key => local configuration error and no automatic unbind.
-- [ ] Separate missing-credentials from connected-but-unavailable state. On transient startup failure, schedule a bounded retry on the application task rather than returning into BLE setup; ensure existing MQTT pump and token fetch do not race and the manual long-press path remains unchanged.
+- [ ] Separate missing-credentials from connected-but-unavailable state. On transient startup failure, schedule a bounded retry on the application task rather than returning into BLE setup; ensure existing MQTT pump and token fetch do not race. A bound device's Wi-Fi timeout must retain its saved SSIDs and let the station continue its scan/reconnect loop; only unbound first pairing keeps the old clear-and-BLE timeout. Synchronize `protocol_` replacement/use against manual long-press unbind and reset, so the retry task cannot destroy a protocol in use.
 - [ ] Re-run host tests and check retry path for no unbounded immediate loop. Use serial logs to distinguish retry from activation failure.
 
 ## Chunk 3: Integration and device verification

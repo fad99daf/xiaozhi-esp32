@@ -6,7 +6,7 @@
 #define TAG "Settings"
 
 Settings::Settings(const std::string& ns, bool read_write) : ns_(ns), read_write_(read_write) {
-    nvs_open(ns.c_str(), read_write_ ? NVS_READWRITE : NVS_READONLY, &nvs_handle_);
+    open_status_ = nvs_open(ns.c_str(), read_write_ ? NVS_READWRITE : NVS_READONLY, &nvs_handle_);
 }
 
 Settings::~Settings() {
@@ -35,6 +35,39 @@ std::string Settings::GetString(const std::string& key, const std::string& defau
         value.pop_back();
     }
     return value;
+}
+
+esp_err_t Settings::GetStringStatus(const std::string& key, std::string& value, size_t max_value_length) {
+    value.clear();
+    if (nvs_handle_ == 0) {
+        // A read-only open of a namespace that has never been created returns
+        // NOT_FOUND. Treat that as an unbound device, while retaining real
+        // NVS errors so startup does not accidentally erase a binding.
+        return open_status_ == ESP_OK ? ESP_ERR_NVS_INVALID_HANDLE : open_status_;
+    }
+
+    size_t length = 0;
+    esp_err_t err = nvs_get_str(nvs_handle_, key.c_str(), nullptr, &length);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (length == 0 || length > max_value_length + 1) {
+        return ESP_ERR_NVS_INVALID_LENGTH;
+    }
+
+    std::string buffer(length, '\0');
+    err = nvs_get_str(nvs_handle_, key.c_str(), buffer.data(), &length);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (length == 0 || length > buffer.size() || buffer[length - 1] != '\0') {
+        return ESP_ERR_NVS_INVALID_LENGTH;
+    }
+    value.assign(buffer.data(), length - 1);
+    return ESP_OK;
 }
 
 void Settings::SetString(const std::string& key, const std::string& value) {

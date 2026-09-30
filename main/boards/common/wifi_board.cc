@@ -242,8 +242,26 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
 #if CONFIG_TUYA_BLE_PROVISIONING
-    // No SoftAP fallback: clear WiFi credentials and reboot so BLE
-    // provisioning re-runs on next boot (mirrors EnterWifiConfigMode).
+    // A bound device must keep its saved WiFi credentials. WifiStation owns
+    // the scan/reconnect timer; stopping it here would prevent recovery when
+    // the router comes back. Only a never-bound first pairing may restart BLE.
+    Settings tuya_settings("tuya", false);
+    std::string devid;
+    esp_err_t credential_status = tuya_settings.GetStringStatus("devid", devid, 31);
+    if (credential_status != ESP_ERR_NVS_NOT_FOUND) {
+        if (credential_status == ESP_OK && !devid.empty() &&
+            tuya_settings.GetBool(kTuyaReprovisionPendingKey)) {
+            // Resume only a user-requested long-press flow, not automatic
+            // reprovisioning after a router outage.
+            Application::GetInstance().Schedule([board]() {
+                board->ResumePendingTuyaReprovisioning();
+            });
+        }
+        ESP_LOGW(TAG, "WiFi connection timeout on bound/unknown Tuya device; station keeps retrying");
+        board->GetDisplay()->ShowNotification("WiFi连接超时，继续重试");
+        return;
+    }
+
     ESP_LOGW(TAG, "WiFi connection timeout, rebooting into BLE provisioning");
     SsidManager::GetInstance().Clear();
     board->GetDisplay()->ShowNotification(Lang::Strings::ENTERING_WIFI_CONFIG_MODE);
@@ -335,15 +353,15 @@ void WifiBoard::EnterWifiConfigMode() {
     }
     reprovisioning_ = true;
 
-    int attempt = 0;
+    int previous_attempts = 0;
     {
-        Settings settings("tuya", true);
+        Settings settings("tuya", false);
         if (settings.GetString("devid").empty()) {
             ForceLocalTuyaReprovisioning(Lang::Strings::ENTERING_WIFI_CONFIG_MODE);
             return;
         }
 
-        const int previous_attempts = settings.GetInt(kTuyaReprovisionAttemptKey);
+        previous_attempts = settings.GetInt(kTuyaReprovisionAttemptKey);
         if (settings.GetBool(kTuyaReprovisionPendingKey) &&
             previous_attempts >= kTuyaReprovisionMaxAttempts) {
             ESP_LOGW(TAG, "Tuya unbind was not confirmed after %d attempts; forcing local reprovisioning",
@@ -352,7 +370,18 @@ void WifiBoard::EnterWifiConfigMode() {
             return;
         }
 
-        attempt = previous_attempts + 1;
+    }
+
+    if (app.DeferTuyaReprovisioningIfStarting()) {
+        ESP_LOGI(TAG, "Manual reprovisioning deferred until Tuya startup candidate is ready");
+        GetDisplay()->ShowNotification("等待云端连接完成后解绑...");
+        reprovisioning_ = false;
+        return;
+    }
+
+    const int attempt = previous_attempts + 1;
+    {
+        Settings settings("tuya", true);
         // Commit this before the synchronous SDK call: the call can block even
         // after the cloud has accepted the unbind request.
         settings.SetBool(kTuyaReprovisionPendingKey, true);
