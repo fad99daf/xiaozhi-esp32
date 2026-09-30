@@ -56,14 +56,17 @@ class TuyaMusicSkillTest(unittest.TestCase):
         audio = source("main/audio/audio_service.cc")
         output = audio[audio.index("void AudioService::AudioOutputTask()"):
                        audio.index("void AudioService::OpusCodecTask()")]
-        decoder = audio[audio.index("void AudioService::OpusCodecTask()"):
+        decoder = audio[audio.index("void AudioService::ProcessDecodePacket("):
                         audio.index("void AudioService::PushTaskToEncodeQueue")]
-        self.assertIn("!audio_decode_busy_", output)
-        self.assertIn("audio_decode_busy_ = true", decoder)
-        self.assertIn("audio_decode_busy_ = false", decoder)
+        loop = audio[audio.index("void AudioService::OpusCodecLoop()"):
+                     audio.index("void AudioService::ProcessDecodePacket(")]
+        self.assertIn("decode_in_flight_ == 0", output)
+        self.assertIn("decode_in_flight_++", loop)
+        self.assertIn("decode_in_flight_--", loop)
         stale = decoder[decoder.index("if (generation != output_generation_.load())"):
                         decoder.index("auto ret = esp_opus_dec_decode")]
-        self.assertLess(stale.index("decoder_lock.unlock()"), stale.index("finish_decode()"))
+        self.assertIn("return;", stale)
+        self.assertNotIn("audio_queue_mutex_", stale)
 
     def test_aborted_tts_also_pauses_music_state(self):
         player = source("main/audio/music_player.cc")
@@ -100,8 +103,8 @@ class TuyaMusicSkillTest(unittest.TestCase):
                        app.index('strcmp(state->valuestring, "abort") == 0')]
         self.assertLess(callback.index("SetDeviceState(kDeviceStateListening)"),
                         callback.index("NotifyMusicTtsFinished()"))
-        self.assertGreaterEqual(callback.count("Schedule([this, sequence]()"), 2)
-        self.assertIn("music_tts_stop_sequence_.load() == sequence", callback)
+        self.assertGreaterEqual(callback.count("Schedule([this, generation]()"), 2)
+        self.assertIn("generation != tts_generation_ || aborted_", callback)
 
     def test_mqtt_transport_uses_shared_skill_card_selector(self):
         app = source("main/application.cc")

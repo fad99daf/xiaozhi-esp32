@@ -31,7 +31,7 @@ struct TestCV : std::condition_variable {
 struct AudioStreamPacket { int sample_rate=16000, frame_duration=40; uint32_t timestamp=1; std::vector<uint8_t> payload; };
 struct DecodeAudioPacket : AudioStreamPacket { ~DecodeAudioPacket() { if(packet_destroy_hook) packet_destroy_hook(); } };
 enum AudioTaskType { kAudioTaskTypeDecodeToPlaybackQueue, kAudioTaskTypeEncodeToSendQueue, kAudioTaskTypeEncodeToTestingQueue };
-struct AudioTask { AudioTaskType type; std::vector<int16_t> pcm; uint32_t timestamp=1; };
+struct AudioTask { AudioTaskType type; std::vector<int16_t> pcm; uint32_t timestamp=1; bool is_music=false; };
 struct Codec {
     bool enabled=false;
     std::atomic<int> outputs{0};
@@ -65,19 +65,23 @@ struct AudioService {
     std::deque<std::unique_ptr<DecodeAudioPacket>> audio_decode_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_playback_queue_,audio_encode_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_music_playback_queue_;
-    bool music_paused_=false, audio_decode_busy_=false, audio_output_busy_=false;
+    bool music_paused_=false, audio_output_busy_=false;
     std::deque<std::unique_ptr<AudioStreamPacket>> audio_testing_queue_,audio_send_queue_;
     std::deque<uint32_t> timestamp_queue_;
     void *opus_decoder_=(void*)1, *opus_encoder_=nullptr, *output_resampler_=(void*)1;
     int decoder_frame_size_=1, decoder_sample_rate_=16000, encoder_frame_size_=1, encoder_outbuf_size_=1;
     int audio_power_timer_=0;
+    int decode_in_flight_=0, playback_in_flight_=0;
+    std::vector<int16_t> resample_buffer_;
     std::chrono::steady_clock::time_point last_output_time_;
     struct { int playback_count=0,decode_count=0,encode_count=0; } debug_statistics_;
     struct { std::function<void()> on_send_queue_available; } callbacks_;
     void SetDecodeSampleRate(int,int) {}
     void AbortOutput(); void ResetDecoder(); void FlushAudioQueues();
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket>, bool);
-    void AudioOutputTask(); void OpusCodecTask();
+    void AudioOutputTask(); void OpusCodecTask(); void OpusCodecLoop();
+    void ProcessDecodePacket(std::unique_ptr<DecodeAudioPacket>, uint32_t);
+    void ProcessEncodeTask(std::unique_ptr<AudioTask>);
     void stop() { std::lock_guard<std::mutex> lock(audio_queue_mutex_); service_stopped_=true; audio_queue_cv_.notify_all(); }
 };
 // AUDIO_SERVICE_METHODS
@@ -134,6 +138,29 @@ int main() {
         waiting.get_future().wait();service.AbortOutput();service.ResetDecoder();
         assert(!producer.get());assert(service.audio_decode_queue_.empty());
     }
+    // A burst larger than capacity must wait and resume without losing order
+    // (the blocking push used on no-PSRAM Tuya targets).
+    {
+        AudioService service;
+        std::promise<void> waiting; full_queue = &waiting;
+        auto producer = std::async(std::launch::async, [&] {
+            for (int i = 0; i < 100; ++i) {
+                auto packet = std::make_unique<AudioStreamPacket>();
+                packet->timestamp = i;
+                assert(service.PushPacketToDecodeQueue(std::move(packet), true));
+            }
+        });
+        waiting.get_future().wait();
+        for (int i = 0; i < 100; ++i) {
+            std::unique_lock<std::mutex> lock(service.audio_queue_mutex_);
+            service.audio_queue_cv_.wait(lock, [&] { return !service.audio_decode_queue_.empty(); });
+            assert(service.audio_decode_queue_.size() <= MAX_DECODE_PACKETS_IN_QUEUE);
+            assert(service.audio_decode_queue_.front()->timestamp == (uint32_t)i);
+            service.audio_decode_queue_.pop_front();
+            service.audio_queue_cv_.notify_all();
+        }
+        producer.get();
+    }
     // A subsequent generation must still play normally after abort/reset.
     {
         AudioService service;
@@ -144,6 +171,7 @@ int main() {
         std::thread worker([&]{service.AudioOutputTask();});
         played.get_future().wait();service.stop();worker.join();
         assert(service.codec.outputs==1);output_hook={};
+        assert(service.playback_in_flight_==0 && !service.audio_output_busy_);
     }
 
     // A voice abort/reset must preserve paused music and allow it to resume.
