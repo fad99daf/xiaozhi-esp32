@@ -10,12 +10,14 @@
 #include <freertos/idf_additions.h>
 #include <cJSON.h>
 #include <decoder/impl/esp_mp3_dec.h>
+#include <simple_dec/esp_audio_simple_dec.h>
 
 #define TAG "MusicPlayer"
 #define MUSIC_MAX_URLS 16
 #define MUSIC_MAX_URL_LENGTH 2048
 #define MUSIC_HTTP_READ_SIZE 4096
 #define MUSIC_ENCODED_BUFFER_LIMIT (64 * 1024)
+#define MUSIC_DECODED_BUFFER_LIMIT 16384
 
 static const cJSON* GetStringField(const cJSON* object, const char* name) {
     const cJSON* value = cJSON_GetObjectItem(object, name);
@@ -35,9 +37,11 @@ static const cJSON* SelectSkillContainer(const cJSON* root) {
 }
 
 MusicPlayer::MusicPlayer(AudioCodec* codec, BeginPlayback begin_playback, PcmSink pcm_sink,
-                         WaitForOutput wait_for_output, CancelOutput cancel_output)
+                         WaitForOutput wait_for_output, CancelOutput cancel_output,
+                         PauseOutput pause_output, ResumeOutput resume_output)
     : codec_(codec), begin_playback_(std::move(begin_playback)), pcm_sink_(std::move(pcm_sink)),
-      wait_for_output_(std::move(wait_for_output)), cancel_output_(std::move(cancel_output)) {
+      wait_for_output_(std::move(wait_for_output)), cancel_output_(std::move(cancel_output)),
+      pause_output_(std::move(pause_output)), resume_output_(std::move(resume_output)) {
     task_stopped_ = xSemaphoreCreateBinaryStatic(&task_stopped_storage_);
 }
 
@@ -84,11 +88,37 @@ bool MusicPlayer::HandleSkillCard(const cJSON* root) {
     const cJSON* action_item = container ? GetStringField(container, "action") : nullptr;
     const char* action = action_item ? action_item->valuestring : "";
     if (strcmp(action, "stop") == 0) {
-        Stop();
+        // Tuya PlayControl uses "stop" for pause. Keep the active stream and
+        // queued PCM so a later resume card (without URLs) can continue it.
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        if (playback_state_.PauseForTurn()) {
+            if (pause_output_) pause_output_();
+            ESP_LOGI(TAG, "Music paused; stream retained for resume");
+        } else {
+            // A not-yet-started playlist has no playback position to retain.
+            request_generation_.fetch_add(1);
+            pending_urls_.clear();
+            pending_ticket_ = gate_.Arm(false);
+            if (cancel_output_) cancel_output_();
+            if (task_) xTaskNotifyGive(task_);
+        }
         return true;
     }
 
     const cJSON* data = container ? cJSON_GetObjectItem(container, "data") : nullptr;
+    const cJSON* pre_tts = cJSON_IsObject(data) ? cJSON_GetObjectItem(data, "preTtsFlag") : nullptr;
+    const bool wait_for_tts = cJSON_IsTrue(pre_tts);
+    if (strcmp(action, "resume") == 0) {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        if (!playback_state_.RequestResume(gate_, wait_for_tts)) {
+            ESP_LOGW(TAG, "Cannot resume: no interrupted music stream");
+            return false;
+        }
+        if (playback_state_.OnTtsFinished(gate_) && resume_output_) resume_output_();
+        ESP_LOGI(TAG, "Music resume %s", playback_state_.paused() ? "awaiting TTS" : "ready");
+        return true;
+    }
+
     const cJSON* audios = cJSON_IsObject(data) ? cJSON_GetObjectItem(data, "audios") : nullptr;
     if ((strcmp(action, "play") != 0 && strcmp(action, "next") != 0 && strcmp(action, "prev") != 0) ||
         !cJSON_IsArray(audios)) {
@@ -110,8 +140,6 @@ bool MusicPlayer::HandleSkillCard(const cJSON* root) {
         urls.emplace_back(url->valuestring);
     }
 
-    const cJSON* pre_tts = cJSON_IsObject(data) ? cJSON_GetObjectItem(data, "preTtsFlag") : nullptr;
-    bool wait_for_tts = cJSON_IsTrue(pre_tts);
     if (urls.empty()) {
         ESP_LOGW(TAG, "Music skill card contains no supported MP3 URL");
         return false;
@@ -122,6 +150,7 @@ bool MusicPlayer::HandleSkillCard(const cJSON* root) {
     {
         std::lock_guard<std::mutex> lock(request_mutex_);
         // Supersede only the previous music PCM, never the shared TTS queue.
+        playback_state_.Stop();
         if (cancel_output_) cancel_output_();
         pending_urls_ = std::move(urls);
         pending_ticket_ = gate_.Arm(wait_for_tts);
@@ -133,12 +162,17 @@ bool MusicPlayer::HandleSkillCard(const cJSON* root) {
 }
 
 void MusicPlayer::BeginTurn() {
-    // A new request supersedes music from the previous turn before new TTS.
+    // Pause the live stream at its PCM boundary; do not discard HTTP/decoder
+    // state just because the user starts another voice turn.
     {
         std::lock_guard<std::mutex> lock(request_mutex_);
-        request_generation_.fetch_add(1);
-        pending_urls_.clear();
-        if (cancel_output_) cancel_output_();
+        if (playback_state_.PauseForTurn()) {
+            if (pause_output_) pause_output_();
+        } else {
+            request_generation_.fetch_add(1);
+            pending_urls_.clear();
+            if (cancel_output_) cancel_output_();
+        }
         gate_.BeginTurn();
         pending_ticket_ = gate_.Arm(false);
     }
@@ -146,16 +180,27 @@ void MusicPlayer::BeginTurn() {
 }
 
 void MusicPlayer::NotifyTtsStarted() {
+    std::lock_guard<std::mutex> lock(request_mutex_);
     gate_.NotifyTtsStarted();
+    if (playback_state_.PauseForTts() && pause_output_) pause_output_();
 }
 
 void MusicPlayer::NotifyTtsFinished() {
-    gate_.NotifyTtsFinished();
+    {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        gate_.NotifyTtsFinished();
+        if (playback_state_.OnTtsFinished(gate_)) {
+            if (resume_output_) resume_output_();
+            ESP_LOGI(TAG, "Music resumed after TTS; continuing retained stream");
+        }
+    }
     if (task_) xTaskNotifyGive(task_);
 }
 
 void MusicPlayer::NotifyTtsAborted() {
+    std::lock_guard<std::mutex> lock(request_mutex_);
     gate_.NotifyTtsAborted();
+    if (playback_state_.PauseForTts() && pause_output_) pause_output_();
     if (task_) xTaskNotifyGive(task_);
 }
 
@@ -163,6 +208,7 @@ void MusicPlayer::Stop() {
     {
         std::lock_guard<std::mutex> lock(request_mutex_);
         request_generation_.fetch_add(1);
+        playback_state_.Stop();
         pending_urls_.clear();
         pending_ticket_ = gate_.Arm(false);
         // Cancel only music PCM. TTS frames can share the output queue.
@@ -220,6 +266,7 @@ void MusicPlayer::TaskLoop() {
             std::lock_guard<std::mutex> lock(request_mutex_);
             if (IsCancelled(generation)) continue;
             playback_generation = begin_playback_ ? begin_playback_() : 0;
+            playback_state_.StartTrack();
         }
         for (const auto& url : urls) {
             if (IsCancelled(generation)) break;
@@ -230,6 +277,10 @@ void MusicPlayer::TaskLoop() {
         }
         // Decoding can finish while the final PCM frames are still queued.
         if (!IsCancelled(generation) && wait_for_output_) wait_for_output_();
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            if (!IsCancelled(generation)) playback_state_.Stop();
+        }
     }
 }
 
@@ -269,28 +320,48 @@ bool MusicPlayer::StreamMp3(const std::string& url, uint32_t request_generation,
         ESP_LOGW(TAG, "Music URL returned HTTP %d", esp_http_client_get_status_code(http));
         goto cleanup;
     }
-    if (esp_mp3_dec_open(nullptr, 0, &decoder) != ESP_AUDIO_ERR_OK || !decoder) goto cleanup;
-    ESP_LOGI(TAG, "Music HTTP %d, MP3 decoder ready", esp_http_client_get_status_code(http));
+    {
+        // Simple Decoder uses the common frame-decoder registry. Register only
+        // MP3, without changing or allocating other audio decoder types.
+        if (!esp_audio_dec_get_ops(ESP_AUDIO_TYPE_MP3) &&
+            esp_mp3_dec_register() != ESP_AUDIO_ERR_OK) goto cleanup;
+        esp_audio_simple_dec_cfg_t cfg = {};
+        cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+        cfg.use_frame_dec = false;  // HTTP chunks are not MP3 frame boundaries.
+        const auto result = esp_audio_simple_dec_open(&cfg, &decoder);
+        if (result != ESP_AUDIO_ERR_OK || !decoder) {
+            ESP_LOGE(TAG, "Failed to open MP3 stream decoder: %d", result);
+            goto cleanup;
+        }
+    }
+    ESP_LOGI(TAG, "Music HTTP %d, MP3 stream decoder ready", esp_http_client_get_status_code(http));
 
     while (!IsCancelled(request_generation)) {
         int received = esp_http_client_read(http, (char*)read_buffer, sizeof(read_buffer));
         if (received < 0) break;
         if (received == 0) {
-            success = true;
+            if (!esp_http_client_is_complete_data_received(http)) {
+                ESP_LOGW(TAG, "Music HTTP stream ended before the body was complete");
+                break;
+            }
+            // Retain one HTTP chunk as lookahead, so the parser receives EOS
+            // with real final data rather than inferring it from a short read.
+            success = DecodeAvailable(decoder, encoded, request_generation, playback_generation,
+                                      &resampler, &resampler_rate, true);
             break;
         }
+        if (!DecodeAvailable(decoder, encoded, request_generation, playback_generation,
+                             &resampler, &resampler_rate, false)) break;
         if (encoded.size() + (size_t)received > MUSIC_ENCODED_BUFFER_LIMIT) {
             ESP_LOGW(TAG, "MP3 decoder retained too much incomplete input");
             break;
         }
         encoded.insert(encoded.end(), read_buffer, read_buffer + received);
-        if (!DecodeAvailable(decoder, encoded, request_generation, playback_generation,
-                             &resampler, &resampler_rate)) break;
     }
 
 cleanup:
     if (resampler) esp_ae_rate_cvt_close(resampler);
-    if (decoder) esp_mp3_dec_close(decoder);
+    if (decoder) esp_audio_simple_dec_close(decoder);
     esp_http_client_close(http);
     esp_http_client_cleanup(http);
     return success && !IsCancelled(request_generation);
@@ -298,41 +369,59 @@ cleanup:
 
 bool MusicPlayer::DecodeAvailable(void* decoder, std::vector<uint8_t>& encoded,
                                   uint32_t request_generation, uint32_t playback_generation,
-                                  esp_ae_rate_cvt_handle_t* resampler, uint32_t* resampler_rate) {
+                                  esp_ae_rate_cvt_handle_t* resampler, uint32_t* resampler_rate,
+                                  bool eos) {
+    // A stereo MPEG-1 Layer III frame needs at most 1152 * 2 * 2 PCM bytes.
+    // Reuse this buffer throughout the HTTP chunk instead of reallocating per frame.
+    std::vector<uint8_t> decoded(4608);
     while (!encoded.empty() && !IsCancelled(request_generation)) {
-        std::vector<uint8_t> decoded(16384);
-        esp_audio_dec_in_raw_t raw = {
+        esp_audio_simple_dec_raw_t raw = {
             .buffer = encoded.data(),
             .len = (uint32_t)encoded.size(),
+            .eos = eos,
             .consumed = 0,
-            .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
+            .frame_recover = ESP_AUDIO_SIMPLE_DEC_RECOVERY_NONE,
         };
-        esp_audio_dec_out_frame_t frame = {
+        esp_audio_simple_dec_out_t frame = {
             .buffer = decoded.data(),
             .len = (uint32_t)decoded.size(),
             .needed_size = 0,
             .decoded_size = 0,
         };
-        esp_audio_dec_info_t info = {};
-        esp_audio_err_t result = esp_mp3_dec_decode(decoder, &raw, &frame, &info);
-        if (result == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH && frame.needed_size > decoded.size()) {
+        esp_audio_err_t result = esp_audio_simple_dec_process(decoder, &raw, &frame);
+        if (result == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+            if (frame.needed_size <= decoded.size() ||
+                frame.needed_size > MUSIC_DECODED_BUFFER_LIMIT) return false;
             decoded.resize(frame.needed_size);
             raw.consumed = 0;
             frame.buffer = decoded.data();
             frame.len = (uint32_t)decoded.size();
-            result = esp_mp3_dec_decode(decoder, &raw, &frame, &info);
+            frame.decoded_size = 0;
+            result = esp_audio_simple_dec_process(decoder, &raw, &frame);
         }
 
         if (raw.consumed > encoded.size()) return false;
         if (raw.consumed > 0) {
             encoded.erase(encoded.begin(), encoded.begin() + raw.consumed);
         }
-        if (result == ESP_AUDIO_ERR_DATA_LACK || result == ESP_AUDIO_ERR_CONTINUE) return true;
+        if (result == ESP_AUDIO_ERR_DATA_LACK || result == ESP_AUDIO_ERR_CONTINUE) {
+            return !eos || encoded.empty();
+        }
         if (result != ESP_AUDIO_ERR_OK) {
-            if (raw.consumed == 0 && !encoded.empty()) encoded.erase(encoded.begin());
+            // The parser owns frame synchronization. Do not discard arbitrary
+            // bytes on decoder errors, which could silently skip valid frames.
+            ESP_LOGE(TAG, "MP3 stream decode failed: %d", result);
+            return false;
+        }
+        if (frame.decoded_size == 0) {
+            if (raw.consumed == 0) return !eos;
             continue;
         }
-        if (frame.decoded_size == 0 || info.channel == 0 || info.sample_rate == 0) continue;
+        esp_audio_simple_dec_info_t info = {};
+        if (esp_audio_simple_dec_get_info(decoder, &info) != ESP_AUDIO_ERR_OK ||
+            info.channel == 0 || info.channel > 2 || info.sample_rate == 0 ||
+            info.bits_per_sample != 16 || frame.decoded_size > decoded.size() ||
+            frame.decoded_size % (sizeof(int16_t) * info.channel) != 0) return false;
 
         const size_t sample_count = frame.decoded_size / sizeof(int16_t);
         const size_t channel_count = info.channel;

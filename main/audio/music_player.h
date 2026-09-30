@@ -13,6 +13,7 @@
 #include <esp_ae_rate_cvt.h>
 
 #include "audio_codec.h"
+#include "music_playback_state.h"
 #include "music_start_gate.h"
 
 struct cJSON;
@@ -23,9 +24,12 @@ public:
     using PcmSink = std::function<bool(std::vector<int16_t>&&, uint32_t)>;
     using WaitForOutput = std::function<void()>;
     using CancelOutput = std::function<void()>;
+    using PauseOutput = std::function<void()>;
+    using ResumeOutput = std::function<void()>;
 
     MusicPlayer(AudioCodec* codec, BeginPlayback begin_playback, PcmSink pcm_sink,
-                WaitForOutput wait_for_output, CancelOutput cancel_output);
+                WaitForOutput wait_for_output, CancelOutput cancel_output,
+                PauseOutput pause_output, ResumeOutput resume_output);
     ~MusicPlayer();
 
     bool Start();
@@ -44,7 +48,8 @@ private:
                    uint32_t playback_generation);
     bool DecodeAvailable(void* decoder, std::vector<uint8_t>& encoded,
                          uint32_t request_generation, uint32_t playback_generation,
-                         esp_ae_rate_cvt_handle_t* resampler, uint32_t* resampler_rate);
+                         esp_ae_rate_cvt_handle_t* resampler, uint32_t* resampler_rate,
+                         bool eos);
     bool IsCancelled(uint32_t generation) const;
 
     AudioCodec* codec_;
@@ -52,10 +57,13 @@ private:
     PcmSink pcm_sink_;
     WaitForOutput wait_for_output_;
     CancelOutput cancel_output_;
+    PauseOutput pause_output_;
+    ResumeOutput resume_output_;
 
     mutable std::mutex request_mutex_;
     std::vector<std::string> pending_urls_;
     MusicStartGate gate_;
+    MusicPlaybackState playback_state_;  // Guarded by request_mutex_.
     MusicStartGate::Ticket pending_ticket_{false, 0};
     std::atomic<uint32_t> request_generation_{0};
     std::atomic<bool> running_{false};

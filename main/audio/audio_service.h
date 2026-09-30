@@ -98,7 +98,7 @@ enum AudioTaskType {
 struct AudioTask {
     AudioTaskType type;
     std::vector<int16_t> pcm;
-    uint32_t timestamp;
+    uint32_t timestamp = 0;
     bool is_music = false;
 };
 
@@ -186,6 +186,8 @@ public:
     void NotifyMusicTtsFinished();
     void NotifyMusicTtsAborted();
     uint32_t BeginMusicPlayback();
+    void PauseMusicPlayback();
+    void ResumeMusicPlayback();
     void CancelMusicPlayback();
     bool PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, uint32_t generation);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
@@ -232,7 +234,12 @@ private:
     std::deque<std::unique_ptr<AudioStreamPacket>> audio_testing_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_encode_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_playback_queue_;
+    // Music is buffered separately so a TTS decoder reset cannot discard its
+    // next PCM frames while a voice turn temporarily preempts playback.
+    std::deque<std::unique_ptr<AudioTask>> audio_music_playback_queue_;
+    bool music_paused_ = false;  // Guarded by audio_queue_mutex_.
     bool audio_output_busy_ = false;
+    bool audio_decode_busy_ = false;  // TTS decode is between its input and PCM queues.
     // For server AEC
     std::deque<uint32_t> timestamp_queue_;
 

@@ -3,6 +3,7 @@
 #include <string>
 
 #include "music_start_gate.h"
+#include "music_playback_state.h"
 #include "tuya_text_stream.h"
 
 static void TestTaiTextDocuments() {
@@ -80,7 +81,39 @@ static void TestMusicWaitsForLaterTts() {
     assert(gate.Ready(gate.Arm(false)));
 }
 
+static void TestResumePreservesTheActiveStream() {
+    MusicStartGate gate;
+    MusicPlaybackState playback;
+    assert(!playback.RequestResume(gate, true));
+    playback.StartTrack();
+    assert(playback.PauseForTurn());
+    gate.BeginTurn();
+    assert(playback.paused());
+    assert(playback.RequestResume(gate, true));
+    assert(!playback.OnTtsFinished(gate));
+    gate.NotifyTtsStarted();
+    gate.NotifyTtsFinished();
+    assert(playback.OnTtsFinished(gate));
+    assert(!playback.paused());
+    playback.Stop();
+    assert(!playback.RequestResume(gate, false));
+}
+
+static void TestInterruptedReplyDoesNotReleaseMusic() {
+    MusicStartGate gate;
+    MusicPlaybackState playback;
+    playback.StartTrack();
+    assert(playback.PauseForTurn());
+    gate.BeginTurn();
+    assert(playback.RequestResume(gate, true));
+    gate.NotifyTtsAborted();
+    assert(!playback.OnTtsFinished(gate));
+    assert(playback.paused());
+}
+
 int main() {
     TestTaiTextDocuments();
     TestMusicWaitsForLaterTts();
+    TestResumePreservesTheActiveStream();
+    TestInterruptedReplyDoesNotReleaseMusic();
 }

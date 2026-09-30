@@ -161,7 +161,9 @@ void AudioService::Initialize(AudioCodec* codec) {
             return PushPcmToPlaybackQueue(std::move(pcm), generation);
         },
         [this]() { WaitForMusicOutputDrained(); },
-        [this]() { CancelMusicPlayback(); });
+        [this]() { CancelMusicPlayback(); },
+        [this]() { PauseMusicPlayback(); },
+        [this]() { ResumeMusicPlayback(); });
 #endif
 }
 
@@ -228,6 +230,8 @@ void AudioService::Stop() {
     audio_encode_queue_.clear();
     audio_decode_queue_.clear();
     audio_playback_queue_.clear();
+    audio_music_playback_queue_.clear();
+    music_paused_ = false;
     audio_testing_queue_.clear();
     audio_queue_cv_.notify_all();
 }
@@ -341,15 +345,20 @@ void AudioService::AudioInputTask() {
 void AudioService::AudioOutputTask() {
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-        audio_queue_cv_.wait(lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_; });
+        audio_queue_cv_.wait(lock, [this]() {
+            return service_stopped_ || !audio_playback_queue_.empty() ||
+                   (!music_paused_ && audio_decode_queue_.empty() && !audio_decode_busy_ &&
+                    !audio_music_playback_queue_.empty());
+        });
         if (service_stopped_) {
             break;
         }
 
-        const auto generation = output_generation_.load();
-        auto task = std::move(audio_playback_queue_.front());
-        audio_playback_queue_.pop_front();
-        const auto music_generation = music_generation_.load();
+        const bool is_music = audio_playback_queue_.empty();
+        const auto generation = is_music ? music_generation_.load() : output_generation_.load();
+        auto& queue = is_music ? audio_music_playback_queue_ : audio_playback_queue_;
+        auto task = std::move(queue.front());
+        queue.pop_front();
         audio_output_busy_ = true;
         audio_queue_cv_.notify_all();
         lock.unlock();
@@ -362,8 +371,8 @@ void AudioService::AudioOutputTask() {
 
         // Check abort before playing — discards any frame already popped
         // from the queue before ResetDecoder() cleared it.
-        if (output_aborted_ || generation != output_generation_.load() ||
-            (task->is_music && music_generation != music_generation_.load())) {
+        if ((is_music && generation != music_generation_.load()) ||
+            (!is_music && (output_aborted_ || generation != output_generation_.load()))) {
             finish_output();
             continue;
         }
@@ -375,8 +384,8 @@ void AudioService::AudioOutputTask() {
         }
 
         // Enabling output can block while an abort/reset invalidates this frame.
-        if (output_aborted_ || generation != output_generation_.load() ||
-            (task->is_music && music_generation != music_generation_.load())) {
+        if ((is_music && generation != music_generation_.load()) ||
+            (!is_music && (output_aborted_ || generation != output_generation_.load()))) {
             finish_output();
             continue;
         }
@@ -391,7 +400,7 @@ void AudioService::AudioOutputTask() {
         /* Record the timestamp for server AEC */
         if (task->timestamp > 0) {
             lock.lock();
-            if (generation == output_generation_.load()) {
+            if (!is_music && generation == output_generation_.load()) {
                 timestamp_queue_.push_back(task->timestamp);
             }
         }
@@ -418,8 +427,15 @@ void AudioService::OpusCodecTask() {
             const auto generation = output_generation_.load();
             auto packet = std::move(audio_decode_queue_.front());
             audio_decode_queue_.pop_front();
+            audio_decode_busy_ = true;
             audio_queue_cv_.notify_all();
             lock.unlock();
+
+            auto finish_decode = [this]() {
+                std::lock_guard<std::mutex> queue_lock(audio_queue_mutex_);
+                audio_decode_busy_ = false;
+                audio_queue_cv_.notify_all();
+            };
 
             auto task = std::make_unique<AudioTask>();
             task->type = kAudioTaskTypeDecodeToPlaybackQueue;
@@ -442,6 +458,8 @@ void AudioService::OpusCodecTask() {
                 esp_audio_dec_info_t dec_info = {};
                 std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
                 if (generation != output_generation_.load()) {
+                    decoder_lock.unlock();
+                    finish_decode();
                     continue;
                 }
                 auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
@@ -474,6 +492,7 @@ void AudioService::OpusCodecTask() {
                         if (resampler_ret != ESP_AE_ERR_OK || actual_output > resampled.size()) {
                             ESP_LOGE(TAG, "Failed to resample audio: %d (output=%u, capacity=%u)",
                                      resampler_ret, actual_output, (unsigned)resampled.size());
+                            finish_decode();
                             continue;
                         }
                         resampled.resize(actual_output);
@@ -485,6 +504,7 @@ void AudioService::OpusCodecTask() {
                     // in-flight (frame popped before the clear).
                     if (output_aborted_ || generation != output_generation_.load()) {
                         lock.unlock();
+                        finish_decode();
                         continue;
                     }
                     audio_playback_queue_.push_back(std::move(task));
@@ -499,6 +519,9 @@ void AudioService::OpusCodecTask() {
                 lock.lock();
             }
             debug_statistics_.decode_count++;
+            lock.unlock();
+            finish_decode();
+            lock.lock();
         }
         /* Encode the audio to send queue */
         if (!audio_encode_queue_.empty() && audio_send_queue_.size() < MAX_SEND_PACKETS_IN_QUEUE) {
@@ -808,21 +831,30 @@ void AudioService::NotifyMusicTtsAborted() {
 uint32_t AudioService::BeginMusicPlayback() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     const uint32_t generation = ++music_generation_;
+    audio_music_playback_queue_.clear();
+    music_paused_ = false;
     output_aborted_ = false;
     audio_queue_cv_.notify_all();
     return generation;
 }
 
+void AudioService::PauseMusicPlayback() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    music_paused_ = true;
+    audio_queue_cv_.notify_all();
+}
+
+void AudioService::ResumeMusicPlayback() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    music_paused_ = false;
+    audio_queue_cv_.notify_all();
+}
+
 void AudioService::CancelMusicPlayback() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     ++music_generation_;
-    for (auto it = audio_playback_queue_.begin(); it != audio_playback_queue_.end();) {
-        if ((*it)->is_music) {
-            it = audio_playback_queue_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    audio_music_playback_queue_.clear();
+    music_paused_ = false;
     audio_queue_cv_.notify_all();
 }
 
@@ -830,23 +862,25 @@ bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, uint32_t g
     if (pcm.empty()) return true;
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     audio_queue_cv_.wait(lock, [this, generation]() {
-        return service_stopped_ || output_aborted_ || music_generation_.load() != generation ||
-               audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE;
+        return service_stopped_ || music_generation_.load() != generation ||
+               audio_music_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE;
     });
-    if (service_stopped_ || output_aborted_ || music_generation_.load() != generation) return false;
+    if (service_stopped_ || music_generation_.load() != generation) return false;
 
     auto task = std::make_unique<AudioTask>();
     task->type = kAudioTaskTypeDecodeToPlaybackQueue;
     task->is_music = true;
     task->pcm = std::move(pcm);
-    audio_playback_queue_.push_back(std::move(task));
+    audio_music_playback_queue_.push_back(std::move(task));
     audio_queue_cv_.notify_all();
     return true;
 }
 
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
+    return audio_encode_queue_.empty() && audio_decode_queue_.empty() &&
+           audio_playback_queue_.empty() && audio_music_playback_queue_.empty() &&
+           audio_testing_queue_.empty();
 }
 
 void AudioService::WaitForPlaybackQueueEmpty() {
@@ -859,15 +893,15 @@ void AudioService::WaitForPlaybackQueueEmpty() {
 void AudioService::WaitForMusicOutputDrained() {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     audio_queue_cv_.wait(lock, [this]() {
-        return service_stopped_ || (audio_decode_queue_.empty() &&
-                                   audio_playback_queue_.empty() && !audio_output_busy_);
+        return service_stopped_ || (audio_decode_queue_.empty() && !audio_decode_busy_ &&
+                                   audio_playback_queue_.empty() &&
+                                   audio_music_playback_queue_.empty() && !audio_output_busy_);
     });
 }
 
 void AudioService::ResetDecoder() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     ++output_generation_;
-    ++music_generation_;
     std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
     if (opus_decoder_ != nullptr) {
         esp_opus_dec_reset(opus_decoder_);
@@ -892,20 +926,21 @@ void AudioService::FlushAudioQueues() {
     audio_send_queue_.clear();
     audio_decode_queue_.clear();
     audio_playback_queue_.clear();
+    audio_music_playback_queue_.clear();
+    music_paused_ = false;
     audio_testing_queue_.clear();
     timestamp_queue_.clear();
     audio_queue_cv_.notify_all();
 }
 
 void AudioService::AbortOutput() {
-    // Stop audio output immediately: clear all queues and signal the
-    // worker tasks to drop any frames that were already popped before
-    // the clear. Called from Application::AbortSpeaking / CHAT_BREAK handler.
+    // Abort TTS immediately while retaining paused music PCM for a later
+    // PlayControl resume. Called from AbortSpeaking / CHAT_BREAK.
     // clear() destroys owned packets: serialize with every producer/consumer
     // move/pop, otherwise deque corruption and double frees are possible.
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     ++output_generation_;
-    ++music_generation_;
+    music_paused_ = true;
     ESP_LOGW(TAG, "AbortOutput: clearing %d decode + %d playback packets",
              (int)audio_decode_queue_.size(), (int)audio_playback_queue_.size());
     output_aborted_ = true;

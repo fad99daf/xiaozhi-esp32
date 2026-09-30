@@ -44,13 +44,48 @@ class TuyaMusicSkillTest(unittest.TestCase):
         self.assertIn("is_music", cancel)
         self.assertNotIn("audio_decode_queue_.clear()", cancel)
 
-    def test_new_turn_cancels_and_advances_gate_atomically(self):
+    def test_new_turn_pauses_and_advances_gate_atomically(self):
         player = source("main/audio/music_player.cc")
         begin = player[player.index("void MusicPlayer::BeginTurn()"):
                        player.index("void MusicPlayer::NotifyTtsStarted()")]
         self.assertIn("std::lock_guard<std::mutex> lock(request_mutex_)", begin)
         self.assertLess(begin.index("lock(request_mutex_)"), begin.index("gate_.BeginTurn()"))
         self.assertNotIn("Stop();", begin)
+
+    def test_tts_decode_in_flight_takes_priority_over_music(self):
+        audio = source("main/audio/audio_service.cc")
+        output = audio[audio.index("void AudioService::AudioOutputTask()"):
+                       audio.index("void AudioService::OpusCodecTask()")]
+        decoder = audio[audio.index("void AudioService::OpusCodecTask()"):
+                        audio.index("void AudioService::PushTaskToEncodeQueue")]
+        self.assertIn("!audio_decode_busy_", output)
+        self.assertIn("audio_decode_busy_ = true", decoder)
+        self.assertIn("audio_decode_busy_ = false", decoder)
+        stale = decoder[decoder.index("if (generation != output_generation_.load())"):
+                        decoder.index("auto ret = esp_opus_dec_decode")]
+        self.assertLess(stale.index("decoder_lock.unlock()"), stale.index("finish_decode()"))
+
+    def test_aborted_tts_also_pauses_music_state(self):
+        player = source("main/audio/music_player.cc")
+        aborted = player[player.index("void MusicPlayer::NotifyTtsAborted()"):
+                         player.index("void MusicPlayer::Stop()")]
+        self.assertIn("playback_state_.PauseForTts()", aborted)
+
+    def test_resume_card_keeps_stream_and_does_not_require_urls(self):
+        player = source("main/audio/music_player.cc")
+        handler = player[player.index("bool MusicPlayer::HandleSkillCard"):
+                         player.index("void MusicPlayer::BeginTurn()")]
+        self.assertIn('strcmp(action, "resume") == 0', handler)
+        self.assertLess(handler.index('strcmp(action, "resume") == 0'),
+                        handler.index('cJSON_GetObjectItem(data, "audios")'))
+
+    def test_tts_reset_preserves_paused_music_queue(self):
+        audio = source("main/audio/audio_service.cc")
+        reset = audio[audio.index("void AudioService::ResetDecoder()"):
+                      audio.index("void AudioService::FlushAudioQueues()")]
+        self.assertIn("audio_music_playback_queue_", audio)
+        self.assertNotIn("audio_music_playback_queue_.clear()", reset)
+        self.assertIn("music_paused_", audio)
 
     def test_music_worker_waits_for_output_tail(self):
         player = source("main/audio/music_player.cc")
@@ -98,7 +133,7 @@ class TuyaMusicSkillTest(unittest.TestCase):
         player = source("main/audio/music_player.cc")
         audio = source("main/audio/audio_service.cc")
         self.assertIn("esp_http_client_open", player)
-        self.assertIn("esp_mp3_dec_decode", player)
+        self.assertIn("esp_audio_simple_dec_process", player)
         self.assertIn("pcm_sink_", player)
         self.assertIn("bool AudioService::PushPcmToPlaybackQueue", audio)
 
