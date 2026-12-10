@@ -1,0 +1,510 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 4c61bce..5efc1d4 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ # Define source files
+ set(SOURCES "audio/audio_codec.cc"
+             "audio/audio_service.cc"
++            "audio/music_player.cc"
+             "audio/demuxer/ogg_demuxer.cc"
+             "audio/codecs/no_audio_codec.cc"
+             "audio/codecs/box_audio_codec.cc"
+@@ -30,6 +31,8 @@ set(SOURCES "audio/audio_codec.cc"
+             "protocols/mqtt_protocol.cc"
+             "protocols/websocket_protocol.cc"
+             "protocols/tuya_protocol.cc"
++            "protocols/tuya_mqtt_skill.cc"
++            "protocols/tuya_text_stream.cc"
+             "mcp_server.cc"
+             "system_info.cc"
+             "application.cc"
+@@ -1016,6 +1019,7 @@ idf_component_register(SRCS ${SOURCES}
+                         esp_pm
+                         esp_psram
+                         esp_netif
++                        esp_http_client
+                         esp_driver_gpio
+                         esp_driver_uart
+                         esp_driver_spi
+diff --git a/main/application.cc b/main/application.cc
+index 89bd6dc..14fc899 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -7,6 +7,7 @@
+ #include "mqtt_protocol.h"
+ #include "websocket_protocol.h"
+ #include "tuya_protocol.h"
++#include "tuya_mqtt_skill.h"
+ #include "assets/lang_config.h"
+ #include "mcp_server.h"
+ #include "assets.h"
+@@ -15,6 +16,7 @@
+ #include "tuya_registration_key.h"
+ 
+ #include <cstring>
++#include <cstdio>
+ #include <esp_log.h>
+ #include <esp_app_desc.h>
+ #include <cJSON.h>
+@@ -712,11 +714,13 @@ bool Application::InitializeProtocol() {
+         if (strcmp(type->valuestring, "tts") == 0) {
+             auto state = cJSON_GetObjectItem(root, "state");
+             if (strcmp(state->valuestring, "start") == 0) {
++                audio_service_.NotifyMusicTtsStarted();
+                 Schedule([this]() {
+                     aborted_ = false;
+                     SetDeviceState(kDeviceStateSpeaking);
+                 });
+             } else if (strcmp(state->valuestring, "stop") == 0) {
++                audio_service_.NotifyMusicTtsFinished();
+                 Schedule([this]() {
+                     if (GetDeviceState() == kDeviceStateSpeaking) {
+                         if (listening_mode_ == kListeningModeManualStop) {
+@@ -727,6 +731,7 @@ bool Application::InitializeProtocol() {
+                     }
+                 });
+             } else if (strcmp(state->valuestring, "abort") == 0) {
++                audio_service_.NotifyMusicTtsAborted();
+                 // Chat-break: user interrupted TTS -- flush immediately.
+                 ESP_LOGW(TAG, "[BARGE-IN] TTS abort received, flushing audio (state=%d)", (int)GetDeviceState());
+                 aborted_ = true;
+@@ -748,6 +753,7 @@ bool Application::InitializeProtocol() {
+         } else if (strcmp(type->valuestring, "stt") == 0) {
+             auto text = cJSON_GetObjectItem(root, "text");
+             if (cJSON_IsString(text)) {
++                audio_service_.NotifyMusicTurnStarted();
+                 ESP_LOGI(TAG, ">> %s", text->valuestring);
+                 Schedule([display, message = std::string(text->valuestring)]() {
+                     display->SetChatMessage("user", message.c_str());
+@@ -765,6 +771,19 @@ bool Application::InitializeProtocol() {
+             if (cJSON_IsObject(payload)) {
+                 McpServer::GetInstance().ParseMessage(payload);
+             }
++        } else if (strcmp(type->valuestring, "skill") == 0) {
++            auto payload = cJSON_GetObjectItem(root, "payload");
++            if (cJSON_IsObject(payload)) {
++                const cJSON* code = cJSON_GetObjectItem(payload, "code");
++                if (cJSON_IsString(code) &&
++                    (strcmp(code->valuestring, "music") == 0 ||
++                     strcmp(code->valuestring, "story") == 0 ||
++                     strcmp(code->valuestring, "PlayControl") == 0)) {
++                    if (!audio_service_.HandleTuyaMusicSkill(payload)) {
++                        ESP_LOGW(TAG, "Tuya AI music skill card rejected");
++                    }
++                }
++            }
+         } else if (strcmp(type->valuestring, "system") == 0) {
+             auto command = cJSON_GetObjectItem(root, "command");
+             if (cJSON_IsString(command)) {
+@@ -1361,6 +1380,60 @@ void Application::SendMcpMessage(const std::string& payload) {
+     });
+ }
+ 
++void Application::HandleTuyaMqttMessage(const std::string& payload) {
++    if (payload.empty() || payload.size() > 64 * 1024) return;
++    cJSON* root = cJSON_ParseWithLength(payload.data(), payload.size());
++    if (!root) {
++        ESP_LOGW(TAG, "Ignoring malformed Tuya MQTT JSON message");
++        return;
++    }
++
++    auto log_shape = [](const char* label, const cJSON* object) {
++        if (!cJSON_IsObject(object)) return;
++        char keys[192] = {};
++        size_t used = 0;
++        int count = 0;
++        for (const cJSON* item = object->child; item && count < 12; item = item->next, ++count) {
++            if (!item->string) continue;
++            int written = snprintf(keys + used, sizeof(keys) - used, "%s%.24s",
++                                   used ? "," : "", item->string);
++            if (written < 0 || (size_t)written >= sizeof(keys) - used) break;
++            used += (size_t)written;
++        }
++        ESP_LOGI(TAG, "Tuya MQTT %s keys: %s", label, keys);
++    };
++    log_shape("root", root);
++    log_shape("data", cJSON_GetObjectItem(root, "data"));
++    log_shape("payload", cJSON_GetObjectItem(root, "payload"));
++
++    cJSON* text_root = nullptr;
++    const cJSON* packet_type = cJSON_GetObjectItem(root, "packet-type");
++    if (cJSON_IsString(packet_type) && strcmp(packet_type->valuestring, "text") == 0) {
++        const cJSON* packet_payload = cJSON_GetObjectItem(root, "payload");
++        const cJSON* data = cJSON_IsObject(packet_payload)
++                                ? cJSON_GetObjectItem(packet_payload, "data") : nullptr;
++        if (cJSON_IsString(data) && data->valuestring) {
++            text_root = cJSON_ParseWithLength(data->valuestring, strlen(data->valuestring));
++        }
++    }
++
++    if (text_root) log_shape("text", text_root);
++    const cJSON* skill_card = SelectTuyaMqttSkillCard(text_root ? text_root : root);
++
++    if (cJSON_IsObject(skill_card)) {
++        const cJSON* code = cJSON_GetObjectItem(skill_card, "code");
++        ESP_LOGI(TAG, "Tuya MQTT candidate skill code=%s",
++                 cJSON_IsString(code) ? code->valuestring : "(missing)");
++        const bool accepted = audio_service_.HandleTuyaMusicSkill(skill_card);
++        ESP_LOGI(TAG, "Tuya MQTT skill accepted=%d", (int)accepted);
++    } else {
++        ESP_LOGI(TAG, "Tuya MQTT message has no recognized skill card");
++    }
++
++    if (text_root) cJSON_Delete(text_root);
++    cJSON_Delete(root);
++}
++
+ void Application::SetAecMode(AecMode mode) {
+     aec_mode_ = mode;
+     Schedule([this]() {
+diff --git a/main/application.h b/main/application.h
+index 144eb38..9fda9fa 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -116,6 +116,7 @@ public:
+     AecMode GetAecMode() const { return aec_mode_; }
+     void PlaySound(const std::string_view& sound);
+     AudioService& GetAudioService() { return audio_service_; }
++    void HandleTuyaMqttMessage(const std::string& payload);
+ 
+     // Release the active Tuya App binding before Wi-Fi re-provisioning.
+     // Returns false without changing local credentials if cloud confirmation
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index 8bf43f9..dd26e45 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -1,4 +1,5 @@
+ #include "audio_service.h"
++#include "music_player.h"
+ #include <esp_log.h>
+ #include <cstring>
+ 
+@@ -151,10 +152,22 @@ void AudioService::Initialize(AudioCodec* codec) {
+         .skip_unhandled_events = true,
+     };
+     esp_timer_create(&audio_power_timer_args, &audio_power_timer_);
++
++    music_player_ = std::make_unique<MusicPlayer>(
++        codec_,
++        [this]() { return BeginMusicPlayback(); },
++        [this](std::vector<int16_t>&& pcm, uint32_t generation) {
++            return PushPcmToPlaybackQueue(std::move(pcm), generation);
++        },
++        [this]() { WaitForPlaybackQueueEmpty(); },
++        [this]() { AbortOutput(); });
+ }
+ 
+ void AudioService::Start() {
+     service_stopped_ = false;
++    if (music_player_ && !music_player_->Start()) {
++        ESP_LOGW(TAG, "Music playback task unavailable");
++    }
+     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+ 
+     esp_timer_start_periodic(audio_power_timer_, 1000000);
+@@ -198,6 +211,7 @@ void AudioService::Start() {
+ }
+ 
+ void AudioService::Stop() {
++    if (music_player_) music_player_->Shutdown();
+     esp_timer_stop(audio_power_timer_);
+     service_stopped_ = true;
+     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING |
+@@ -330,12 +344,20 @@ void AudioService::AudioOutputTask() {
+         const auto generation = output_generation_.load();
+         auto task = std::move(audio_playback_queue_.front());
+         audio_playback_queue_.pop_front();
++        audio_output_busy_ = true;
+         audio_queue_cv_.notify_all();
+         lock.unlock();
+ 
++        auto finish_output = [this]() {
++            std::lock_guard<std::mutex> queue_lock(audio_queue_mutex_);
++            audio_output_busy_ = false;
++            audio_queue_cv_.notify_all();
++        };
++
+         // Check abort before playing — discards any frame already popped
+         // from the queue before ResetDecoder() cleared it.
+         if (output_aborted_ || generation != output_generation_.load()) {
++            finish_output();
+             continue;
+         }
+ 
+@@ -347,9 +369,11 @@ void AudioService::AudioOutputTask() {
+ 
+         // Enabling output can block while an abort/reset invalidates this frame.
+         if (output_aborted_ || generation != output_generation_.load()) {
++            finish_output();
+             continue;
+         }
+         codec_->OutputData(task->pcm);
++        finish_output();
+ 
+         /* Update the last output time */
+         last_output_time_ = std::chrono::steady_clock::now();
+@@ -753,6 +777,57 @@ void AudioService::PlaySound(const std::string_view& ogg) {
+     demuxer->Process(buf, size);
+ }
+ 
++bool AudioService::HandleTuyaMusicSkill(const std::string& skill_json) {
++    return music_player_ && music_player_->HandleSkillCard(skill_json);
++}
++
++bool AudioService::HandleTuyaMusicSkill(const cJSON* skill_card) {
++    return music_player_ && music_player_->HandleSkillCard(skill_card);
++}
++
++void AudioService::NotifyMusicTurnStarted() {
++    if (music_player_) music_player_->BeginTurn();
++}
++
++void AudioService::NotifyMusicTtsStarted() {
++    if (music_player_) music_player_->NotifyTtsStarted();
++}
++
++void AudioService::NotifyMusicTtsFinished() {
++    if (music_player_) music_player_->NotifyTtsFinished();
++}
++
++void AudioService::NotifyMusicTtsAborted() {
++    if (music_player_) music_player_->NotifyTtsAborted();
++}
++
++uint32_t AudioService::BeginMusicPlayback() {
++    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++    const uint32_t generation = ++output_generation_;
++    output_aborted_ = false;
++    audio_decode_queue_.clear();
++    audio_playback_queue_.clear();
++    audio_queue_cv_.notify_all();
++    return generation;
++}
++
++bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, uint32_t generation) {
++    if (pcm.empty()) return true;
++    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
++    audio_queue_cv_.wait(lock, [this, generation]() {
++        return service_stopped_ || output_aborted_ || output_generation_.load() != generation ||
++               audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE;
++    });
++    if (service_stopped_ || output_aborted_ || output_generation_.load() != generation) return false;
++
++    auto task = std::make_unique<AudioTask>();
++    task->type = kAudioTaskTypeDecodeToPlaybackQueue;
++    task->pcm = std::move(pcm);
++    audio_playback_queue_.push_back(std::move(task));
++    audio_queue_cv_.notify_all();
++    return true;
++}
++
+ bool AudioService::IsIdle() {
+     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+     return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
+@@ -761,7 +836,8 @@ bool AudioService::IsIdle() {
+ void AudioService::WaitForPlaybackQueueEmpty() {
+     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+     audio_queue_cv_.wait(lock, [this]() { 
+-        return service_stopped_ || (audio_decode_queue_.empty() && audio_playback_queue_.empty()); 
++        return service_stopped_ || (audio_decode_queue_.empty() &&
++                                   audio_playback_queue_.empty() && !audio_output_busy_);
+     });
+ }
+ 
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+index 5e3dedb..26e3c8a 100644
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -27,6 +27,9 @@
+ #include "protocol.h"
+ #include "ogg_demuxer.h"
+ 
++class MusicPlayer;
++struct cJSON;
++
+ /*
+  * There are two types of audio data flow:
+  * 1. (MIC) -> [Processors] -> {Encode Queue} -> [Opus Encoder] -> {Send Queue} -> (Server)
+@@ -176,6 +179,14 @@ public:
+     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+     void PlaySound(const std::string_view& sound);
++    bool HandleTuyaMusicSkill(const std::string& skill_json);
++    bool HandleTuyaMusicSkill(const cJSON* skill_card);
++    void NotifyMusicTurnStarted();
++    void NotifyMusicTtsStarted();
++    void NotifyMusicTtsFinished();
++    void NotifyMusicTtsAborted();
++    uint32_t BeginMusicPlayback();
++    bool PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, uint32_t generation);
+     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
+     void ResetDecoder();
+     void SetModelsList(srmodel_list_t* models_list);
+@@ -188,6 +199,7 @@ private:
+     std::unique_ptr<AudioProcessor> audio_processor_;
+     std::unique_ptr<WakeWord> wake_word_;
+     std::unique_ptr<AudioDebugger> audio_debugger_;
++    std::unique_ptr<MusicPlayer> music_player_;
+     void* opus_encoder_ = nullptr;
+     void* opus_decoder_ = nullptr;
+     std::mutex decoder_mutex_;
+@@ -219,6 +231,7 @@ private:
+     std::deque<std::unique_ptr<AudioStreamPacket>> audio_testing_queue_;
+     std::deque<std::unique_ptr<AudioTask>> audio_encode_queue_;
+     std::deque<std::unique_ptr<AudioTask>> audio_playback_queue_;
++    bool audio_output_busy_ = false;
+     // For server AEC
+     std::deque<uint32_t> timestamp_queue_;
+ 
+@@ -244,4 +257,4 @@ private:
+     void CheckAndUpdateAudioPowerState();
+ };
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/main/protocols/tuya_protocol.cc b/main/protocols/tuya_protocol.cc
+index 6df91ad..c55223f 100644
+--- a/main/protocols/tuya_protocol.cc
++++ b/main/protocols/tuya_protocol.cc
+@@ -171,6 +171,7 @@ bool TuyaProtocol::InitIotClient() {
+         // started below is what actually delivers it (iot_client_process).
+         cfg.reset_callback = OnCloudReset;
+         cfg.reset_user_data = this;
++        cfg.message_callback = OnMqttMessage;
+ 
+         iot_client_ = iot_client_init(&cfg);
+         if (iot_client_) {
+@@ -261,6 +262,28 @@ void TuyaProtocol::OnCloudReset(iot_reset_type_t type, void* user) {
+     self->reset_pending_ = true;  // flag only; handled by MqttPumpLoop
+ }
+ 
++void TuyaProtocol::OnMqttMessage(const char* topic, size_t topic_len,
++                                 const uint8_t* data, size_t data_len) {
++    (void)topic;
++    (void)topic_len;
++    constexpr size_t kMaxMqttPayloadBytes = 64 * 1024;
++    if (!data || data_len == 0 || data_len > kMaxMqttPayloadBytes) {
++        ESP_LOGW(TAG, "Ignoring invalid/oversized MQTT message (%u bytes)", (unsigned)data_len);
++        return;
++    }
++
++    // Log only the callback boundary and size, never the payload: MQTT music
++    // URLs can contain signed query parameters and device identifiers.
++    ESP_LOGI(TAG, "MQTT application callback: %u bytes", (unsigned)data_len);
++
++    // The IoT client's callback runs on the MQTT pump. Parsing cards, starting
++    // network playback, or touching application state must happen elsewhere.
++    std::string payload(reinterpret_cast<const char*>(data), data_len);
++    Application::GetInstance().Schedule([payload = std::move(payload)]() {
++        Application::GetInstance().HandleTuyaMqttMessage(payload);
++    });
++}
++
+ bool TuyaProtocol::StartMqttPump() {
+     if (mqtt_pump_running_.exchange(true)) return true;
+ 
+@@ -693,6 +716,7 @@ bool TuyaProtocol::OpenAudioChannel() {
+     has_received_first_nlg_ = false;
+     audio_recv_count_ = 0;
+     audio_reassembly_buf_.clear();
++    text_stream_.Reset();
+     audio_batch_buf_.clear();
+     audio_batch_solo_next_ = true;
+ 
+@@ -708,6 +732,7 @@ void TuyaProtocol::CloseAudioChannel(bool send_goodbye) {
+     connected_ = false;
+     session_active_ = false;
+     disconnect_cleanup_pending_ = false;
++    text_stream_.Reset();
+ 
+     // Session is gone — drop any unsent batched frames.
+     {
+@@ -910,12 +935,18 @@ void TuyaProtocol::HandleAudio(const uint8_t* data, size_t len,
+ }
+ 
+ void TuyaProtocol::HandleText(const char* text, size_t len, uint8_t stream_flag) {
+-    //ESP_LOGI(TAG, "HandleText: flag=%d len=%d text=%.*s", stream_flag, (int)len,
+-    //         (int)(len > 200 ? 200 : len), text);
+     if (!on_incoming_json_) return;
+-    std::string raw(text, len);
++    const auto status = text_stream_.Feed(text, len, stream_flag);
++    if (status == TuyaTextStream::Status::kPending) return;
++    if (status == TuyaTextStream::Status::kDropped) {
++        ESP_LOGW(TAG, "TAI text document dropped (flag=%u, len=%u)",
++                 (unsigned)stream_flag, (unsigned)len);
++        return;
++    }
+ 
+-    cJSON* root = cJSON_Parse(raw.c_str());
++    const auto& raw = text_stream_.document();
++    cJSON* root = cJSON_ParseWithLength(raw.data(), raw.size());
++    text_stream_.Reset();
+     if (!root) {
+         ESP_LOGW(TAG, "HandleText: JSON parse failed");
+         return;
+@@ -970,6 +1001,14 @@ void TuyaProtocol::HandleText(const char* text, size_t len, uint8_t stream_flag)
+             on_incoming_json_(out);
+             cJSON_Delete(out);
+         }
++    } else if (strcmp(bizType->valuestring, "SKILL") == 0) {
++        cJSON* out = cJSON_CreateObject();
++        cJSON_AddStringToObject(out, "type", "skill");
++        // A reference is valid until this callback returns and avoids copying
++        // the entire skill card while internal SRAM is scarce.
++        cJSON_AddItemReferenceToObject(out, "payload", dataObj);
++        on_incoming_json_(out);
++        cJSON_Delete(out);
+     }
+     cJSON_Delete(root);
+ }
+@@ -990,6 +1029,7 @@ void TuyaProtocol::HandleEvent(uint16_t event_type,
+             cJSON_Delete(out);
+         }
+     } else if (event_type == TAI_EVT_CHAT_BREAK) {
++        text_stream_.Reset();
+         ESP_LOGW(TAG, "[BARGE-IN] *** CHAT_BREAK received from server! Aborting TTS. ***");
+         if (on_incoming_json_) {
+             cJSON* out = cJSON_CreateObject();
+@@ -1000,6 +1040,11 @@ void TuyaProtocol::HandleEvent(uint16_t event_type,
+         }
+         has_received_first_nlg_ = false;
+     } else if (event_type == TAI_EVT_END) {
++        if (!text_stream_.document().empty()) {
++            ESP_LOGW(TAG, "Discarding incomplete TAI text at turn end (%u bytes)",
++                     (unsigned)text_stream_.document().size());
++            text_stream_.Reset();
++        }
+         if (has_received_first_nlg_ && on_incoming_json_) {
+             cJSON* out = cJSON_CreateObject();
+             cJSON_AddStringToObject(out, "type", "tts");
+diff --git a/main/protocols/tuya_protocol.h b/main/protocols/tuya_protocol.h
+index cf5dc96..94b61bc 100644
+--- a/main/protocols/tuya_protocol.h
++++ b/main/protocols/tuya_protocol.h
+@@ -2,6 +2,7 @@
+ #define TUYA_PROTOCOL_H
+ 
+ #include "protocol.h"
++#include "tuya_text_stream.h"
+ extern "C" {
+     #include "tuya_ai.h"
+     #include "iot_client.h"
+@@ -58,6 +59,8 @@ private:
+     void MqttPumpLoop();
+     static void MqttPumpTrampoline(void* arg);
+     static void OnCloudReset(iot_reset_type_t type, void* user);
++    static void OnMqttMessage(const char* topic, size_t topic_len,
++                              const uint8_t* data, size_t data_len);
+     void HandleCloudReset();
+ 
+     struct ConnParams {
+@@ -85,6 +88,7 @@ private:
+     int turn_count_ = 0;
+     bool first_tts_audio_pending_ = false;
+     std::vector<uint8_t> audio_reassembly_buf_;
++    TuyaTextStream text_stream_;
+ 
+     // Uplink opus batching (all accesses under send_mutex_)
+     std::vector<uint8_t> audio_batch_buf_;

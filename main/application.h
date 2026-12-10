@@ -19,6 +19,9 @@
 #include "audio_service.h"
 #include "device_state.h"
 #include "device_state_machine.h"
+#if CONFIG_PROTOCOL_TUYA
+#include "tuya_connection_recovery.h"
+#endif
 
 // Main event bits
 #define MAIN_EVENT_SCHEDULE             (1 << 0)
@@ -160,6 +163,17 @@ private:
     TaskHandle_t activation_task_handle_ = nullptr;
     TaskHandle_t tts_drain_task_handle_ = nullptr;  // main-task-owned drain waiter
     uint64_t tts_drain_generation_ = 0;
+
+#if CONFIG_PROTOCOL_TUYA
+    TuyaConnectionRecovery tuya_recovery_;
+    ListeningMode tuya_recovery_mode_ = kListeningModeAutoStop;
+    bool tuya_voice_session_requested_ = false;
+    bool tuya_connection_loss_handled_ = false;
+    std::atomic<bool> network_available_{false};
+    void HandleTuyaConnectionLoss(const std::string& message);
+    void CheckTuyaConnectionRecovery();
+    void CancelTuyaConnectionRecovery();
+#endif
 
 
     // Event handlers

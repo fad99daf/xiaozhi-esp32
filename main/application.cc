@@ -62,6 +62,12 @@ Application::~Application() {
 }
 
 bool Application::SetDeviceState(DeviceState state) {
+#if CONFIG_PROTOCOL_TUYA
+    if (state != kDeviceStateIdle && state != kDeviceStateConnecting &&
+        state != kDeviceStateListening && state != kDeviceStateSpeaking) {
+        CancelTuyaConnectionRecovery();
+    }
+#endif
     return state_machine_.TransitionTo(state);
 }
 
@@ -128,6 +134,13 @@ void Application::Initialize() {
 
     // Set network event callback for UI updates and network state handling
     board.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
+#if CONFIG_PROTOCOL_TUYA
+        // Event bits can coalesce while a TLS call is blocked. Remember the
+        // latest physical network state, not the main loop's processing order.
+        if (event == NetworkEvent::Connected) network_available_ = true;
+        else if (event == NetworkEvent::Disconnected || event == NetworkEvent::Scanning)
+            network_available_ = false;
+#endif
         auto display = Board::GetInstance().GetDisplay();
         
         switch (event) {
@@ -247,11 +260,19 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+#if CONFIG_PROTOCOL_TUYA
+                // Late encoder output after teardown is not a new failure.
+                if (!protocol_ || !protocol_->IsAudioChannelOpened()) continue;
+#endif
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+#if CONFIG_PROTOCOL_TUYA
+                    HandleTuyaConnectionLoss("Tuya AI connection lost");
+#else
                     audio_service_.FlushAudioQueues();
                     protocol_->CloseAudioChannel(false);
                     last_error_message_ = "Tuya AI connection lost";
                     xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+#endif
                     break;
                 }
             }
@@ -278,6 +299,9 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
+#if CONFIG_PROTOCOL_TUYA
+            CheckTuyaConnectionRecovery();
+#endif
             if (audio_service_.ExpireMusicAutoNext(esp_timer_get_time() / 1000)) {
                 ESP_LOGW(TAG, "Music catalog request timed out after 30s; not retrying");
             }
@@ -322,12 +346,16 @@ void Application::HandleNetworkDisconnectedEvent() {
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateConnecting || state == kDeviceStateListening || state == kDeviceStateSpeaking) {
+#if CONFIG_PROTOCOL_TUYA
+        HandleTuyaConnectionLoss("Tuya AI connection lost");
+#else
         {
             std::lock_guard<std::mutex> lock(tts_mutex_);
             CancelTtsLocked();
         }
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
         protocol_->CloseAudioChannel();
+#endif
     }
 
     // Update the status bar immediately to show the network state
@@ -599,7 +627,15 @@ bool Application::InitializeProtocol() {
         DismissAlert();
     });
 
-    protocol_->OnNetworkError([this](const std::string& message) {
+    protocol_->OnNetworkError([this, source = protocol_.get()](const std::string& message) {
+#if CONFIG_PROTOCOL_TUYA
+        // Receive callbacks cannot join the SDK worker. The main task owns
+        // teardown/recovery; ignore errors queued before a new session opened.
+        Schedule([this, source, message]() {
+            if (protocol_.get() != source || protocol_->IsAudioChannelOpened()) return;
+            HandleTuyaConnectionLoss(message);
+        });
+#else
         std::lock_guard<std::mutex> lock(tts_mutex_);
         auto generation = CancelTtsLocked();
         audio_service_.FlushAudioQueues();
@@ -609,6 +645,7 @@ bool Application::InitializeProtocol() {
             SetDeviceState(kDeviceStateIdle);
             Alert(Lang::Strings::ERROR, message.c_str(), "circle_xmark", Lang::Sounds::OGG_EXCLAMATION);
         });
+#endif
     });
     
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
@@ -891,6 +928,12 @@ void Application::StopListening() {
 }
 
 void Application::HandleToggleChatEvent() {
+#if CONFIG_PROTOCOL_TUYA
+    if (tuya_recovery_.Pending()) {
+        CancelTuyaConnectionRecovery();
+        return;
+    }
+#endif
     auto state = GetDeviceState();
     
     if (state == kDeviceStateActivating) {
@@ -912,6 +955,9 @@ void Application::HandleToggleChatEvent() {
     }
 
     if (state == kDeviceStateIdle) {
+#if CONFIG_PROTOCOL_TUYA
+        tuya_connection_loss_handled_ = false;
+#endif
         ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
@@ -925,6 +971,9 @@ void Application::HandleToggleChatEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
+#if CONFIG_PROTOCOL_TUYA
+        CancelTuyaConnectionRecovery();
+#endif
         protocol_->CloseAudioChannel();
     }
 }
@@ -949,6 +998,10 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
+#if CONFIG_PROTOCOL_TUYA
+    CancelTuyaConnectionRecovery();
+    tuya_connection_loss_handled_ = false;
+#endif
     auto state = GetDeviceState();
     
     if (state == kDeviceStateActivating) {
@@ -982,6 +1035,13 @@ void Application::HandleStartListeningEvent() {
 }
 
 void Application::HandleStopListeningEvent() {
+#if CONFIG_PROTOCOL_TUYA
+    CancelTuyaConnectionRecovery();
+    if (GetDeviceState() == kDeviceStateConnecting) {
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
+#endif
     auto state = GetDeviceState();
     
     if (state == kDeviceStateAudioTesting) {
@@ -997,6 +1057,11 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+#if CONFIG_PROTOCOL_TUYA
+    // A new user invocation replaces any pending automatic retry.
+    CancelTuyaConnectionRecovery();
+    tuya_connection_loss_handled_ = false;
+#endif
     if (!protocol_) {
         return;
     }
@@ -1240,6 +1305,10 @@ void Application::AwaitTtsDrain(uint64_t generation) {
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
+#if CONFIG_PROTOCOL_TUYA
+    tuya_voice_session_requested_ = true;
+    tuya_connection_loss_handled_ = false;
+#endif
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);
 }
@@ -1417,6 +1486,9 @@ void Application::HandleTuyaMqttMessage(const std::string& payload) {
 void Application::SetAecMode(AecMode mode) {
     aec_mode_ = mode;
     Schedule([this]() {
+#if CONFIG_PROTOCOL_TUYA
+        CancelTuyaConnectionRecovery();
+#endif
         auto& board = Board::GetInstance();
         auto display = board.GetDisplay();
         switch (aec_mode_) {
@@ -1455,6 +1527,9 @@ bool Application::UnbindTuyaForWifiReprovisioning() {
 
 void Application::ResetProtocol() {
     Schedule([this]() {
+#if CONFIG_PROTOCOL_TUYA
+        CancelTuyaConnectionRecovery();
+#endif
         // Close audio channel if opened
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();
@@ -1463,3 +1538,79 @@ void Application::ResetProtocol() {
         protocol_.reset();
     });
 }
+
+#if CONFIG_PROTOCOL_TUYA
+void Application::CancelTuyaConnectionRecovery() {
+    tuya_recovery_.Cancel();
+    tuya_voice_session_requested_ = false;
+}
+
+void Application::HandleTuyaConnectionLoss(const std::string& message) {
+    if (!protocol_ || tuya_recovery_.Pending() || tuya_connection_loss_handled_) return;
+    tuya_connection_loss_handled_ = true;
+    const auto state = GetDeviceState();
+    const bool resume = tuya_voice_session_requested_ &&
+        (state == kDeviceStateListening || state == kDeviceStateSpeaking ||
+         state == kDeviceStateConnecting);
+    if (resume) {
+        tuya_recovery_mode_ = listening_mode_;
+        tuya_recovery_.Begin(esp_timer_get_time() / 1000);
+    } else {
+        CancelTuyaConnectionRecovery();
+    }
+
+    // Stop the producer BEFORE waiting for the receive worker to exit.
+    audio_service_.EnableVoiceProcessing(false);
+    {
+        std::lock_guard<std::mutex> lock(tts_mutex_);
+        CancelTtsLocked();
+    }
+    audio_service_.FlushAudioQueues();
+    SetDeviceState(kDeviceStateIdle);
+    protocol_->CloseAudioChannel(false);
+    // An encoder task already in flight may have finished during teardown.
+    audio_service_.FlushAudioQueues();
+    Alert(Lang::Strings::ERROR, message.c_str(), "circle_xmark");
+    if (resume) ESP_LOGW(TAG, "Tuya AI recovery queued (max 5 attempts / 60s)");
+}
+
+void Application::CheckTuyaConnectionRecovery() {
+    if (!tuya_recovery_.Pending()) return;
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    if (!protocol_ || !tuya_voice_session_requested_ || GetDeviceState() != kDeviceStateIdle) {
+        CancelTuyaConnectionRecovery();
+        return;
+    }
+    if (tuya_recovery_.Expired(now_ms)) {
+        ESP_LOGW(TAG, "Tuya AI recovery exhausted; waiting for user invocation");
+        CancelTuyaConnectionRecovery();
+        Board::GetInstance().GetDisplay()->ShowNotification("Tuya AI reconnect failed");
+        return;
+    }
+    if (!network_available_ || !tuya_recovery_.Due(now_ms)) return;
+
+    tuya_recovery_.Attempt();
+    ESP_LOGI(TAG, "Tuya AI reconnect attempt %u/5", tuya_recovery_.Attempts());
+    SetDeviceState(kDeviceStateConnecting);
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    if (protocol_->OpenAudioChannel() && protocol_->IsAudioChannelOpened()) {
+        tuya_recovery_.Cancel();
+        DismissAlert();
+        SetListeningMode(tuya_recovery_mode_);
+        ESP_LOGI(TAG, "Tuya AI recovery succeeded; listening resumed");
+        return;
+    }
+    audio_service_.EnableVoiceProcessing(false);
+    protocol_->CloseAudioChannel(false);
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    audio_service_.FlushAudioQueues();
+    SetDeviceState(kDeviceStateIdle);
+    const int64_t finished_ms = esp_timer_get_time() / 1000;
+    tuya_recovery_.Failed(finished_ms);
+    if (tuya_recovery_.Expired(finished_ms)) {
+        ESP_LOGW(TAG, "Tuya AI recovery exhausted; waiting for user invocation");
+        CancelTuyaConnectionRecovery();
+        Board::GetInstance().GetDisplay()->ShowNotification("Tuya AI reconnect failed");
+    }
+}
+#endif

@@ -1333,11 +1333,11 @@ void TuyaProtocol::HandleDisconnect(uint8_t reason, uint8_t detail,
     // This callback is invoked by the TAI receive thread. tai_disconnect()
     // must run elsewhere because it joins that thread and releases its TLS
     // buffers before a reconnect can allocate another session.
-    Application::GetInstance().Schedule([this]() {
-        CloseAudioChannel(false);
-    });
-
     if (on_network_error_) {
         on_network_error_("Tuya AI connection lost");
+    } else {
+        Application::GetInstance().Schedule([this]() {
+            CloseAudioChannel(false);
+        });
     }
 }
